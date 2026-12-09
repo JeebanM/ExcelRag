@@ -116,7 +116,7 @@ class RerankingConfig(BaseModel):
     strategy: RerankingStrategy = "score_fusion"
     candidate_count: int = Field(default=15, ge=1, le=100)
     final_k: int = Field(default=5, ge=1, le=100)
-    score_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
+    score_threshold: float = Field(default=0.3, ge=0.0, le=1.0)
     batch_size: int = Field(default=16, ge=1, le=64)
     timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     fallback_behavior: RerankFallbackBehavior = "keep_original_order"

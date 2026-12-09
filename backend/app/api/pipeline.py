@@ -624,6 +624,10 @@ def test_reranking_pipeline(
         retrieval.candidates,
         effective.reranking,
         settings=settings,
+        date_filter_applied=retrieval.date_filter_applied,
+        date_start=retrieval.date_start,
+        date_end=retrieval.date_end,
+        sql_filter_applied=retrieval.sql_filter_applied,
     )
 
 

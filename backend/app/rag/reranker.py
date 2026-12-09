@@ -1,11 +1,12 @@
-"""Configurable RAG reranker (local cross-feature scorer + optional Gemini listwise)."""
+"""Configurable RAG reranker (local cross-feature scorer + structured Gemini scorer)."""
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
-from typing import Sequence
+from typing import Any, Protocol, Sequence
 
 from google import genai
 from google.genai import types
@@ -16,6 +17,21 @@ from app.llm.query_parser import get_effective_gemini_api_key
 from app.pipeline.config_schema import RerankingConfig
 from app.rag.retriever import RetrievedChunkCandidate
 
+logger = logging.getLogger("excelrag.reranker")
+
+
+class GeminiRerankScorerProtocol(Protocol):
+    """Protocol allowing unit tests to inject a deterministic Gemini rerank scorer."""
+
+    def score_candidates(
+        self,
+        *,
+        query: str,
+        items: list[dict[str, Any]],
+        model: str,
+        timeout_seconds: float,
+    ) -> dict[str, float]: ...
+
 
 class RerankComparisonItem(BaseModel):
     chunk_id: str
@@ -25,17 +41,27 @@ class RerankComparisonItem(BaseModel):
     after_rank: int
     original_score: float
     rerank_score: float
+    in_date_range: bool = True
     content_preview: str
 
 
 class RerankOutcome(BaseModel):
     enabled: bool
     skipped: bool
+    skip_reason: str | None = None
     provider: str
     model: str
     strategy: str
     input_count: int
     output_count: int
+    effective_final_k: int = 0
+    score_threshold_applied: float = 0.0
+    filtered_out_count: int = 0
+    out_of_range_count: int = 0
+    date_filter_applied: bool = False
+    date_start: str | None = None
+    date_end: str | None = None
+    sql_filter_applied: str | None = None
     latency_ms: float
     fallback_triggered: bool = False
     error_message: str | None = None
@@ -47,9 +73,23 @@ def _tokenize(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text.lower()))
 
 
+def _is_in_date_range(
+    record_date: str | None,
+    date_start: str | None,
+    date_end: str | None,
+) -> bool:
+    if not date_start or not date_end:
+        return True
+    if not record_date:
+        return False
+    return date_start <= record_date <= date_end
+
+
 def _local_cross_score(
     query: str,
     candidate: RetrievedChunkCandidate,
+    *,
+    normalized_base: float | None = None,
 ) -> float:
     """Compute cross-feature relevance score combining lexical overlap, phrase, and retrieval score."""
     q_tokens = _tokenize(query)
@@ -63,17 +103,45 @@ def _local_cross_score(
     numeric_bonus = (len(q_nums & c_nums) / max(1, len(q_nums))) if q_nums else 0.0
     phrase_bonus = 0.15 if query.strip().lower() in candidate.content.lower() else 0.0
 
-    base = min(1.0, max(0.0, candidate.score))
+    base = (
+        min(1.0, max(0.0, normalized_base))
+        if normalized_base is not None
+        else min(1.0, max(0.0, candidate.score))
+    )
     combined = (0.45 * overlap) + (0.20 * numeric_bonus) + (0.25 * base) + phrase_bonus
     return round(min(1.0, combined), 6)
 
 
-def _gemini_listwise_scores(
+def _gemini_relevance_scores(
     query: str,
     candidates: Sequence[RetrievedChunkCandidate],
     config: RerankingConfig,
+    *,
     settings: Settings | None = None,
+    scorer: GeminiRerankScorerProtocol | None = None,
 ) -> dict[str, float]:
+    items = [
+        {
+            "chunk_id": c.chunk_id,
+            "file_name": c.file_name,
+            "record_date": c.record_date,
+            "text": c.content[:400],
+        }
+        for c in candidates[: config.batch_size]
+    ]
+
+    if scorer is not None:
+        raw_scores = scorer.score_candidates(
+            query=query,
+            items=items,
+            model=config.model,
+            timeout_seconds=config.timeout_seconds,
+        )
+        return {
+            str(k): round(max(0.0, min(1.0, float(v))), 6)
+            for k, v in raw_scores.items()
+        }
+
     api_key = get_effective_gemini_api_key(settings)
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is required for gemini_reranker.")
@@ -87,13 +155,12 @@ def _gemini_listwise_scores(
         ),
     )
 
-    items = [
-        {"chunk_id": c.chunk_id, "text": c.content[:400]}
-        for c in candidates[: config.batch_size]
-    ]
     prompt = (
         f"Query: {query}\n"
-        f"Score relevance from 0.0 to 1.0 for each chunk:\n{json.dumps(items)}"
+        "Score each candidate independently on a continuous relevance scale from 0.0 to 1.0 "
+        "(0.0=irrelevant, 0.3=weakly related, 0.7=relevant, 1.0=exact match). "
+        "Do NOT return rank-derived placeholders.\n"
+        f"Candidates:\n{json.dumps(items)}"
     )
     schema = {
         "type": "object",
@@ -116,17 +183,24 @@ def _gemini_listwise_scores(
     interaction = client.interactions.create(
         model=config.model,
         input=prompt,
-        system_instruction="Return relevance scores between 0.0 and 1.0 for each chunk_id.",
+        system_instruction=(
+            "You are a precision document relevance scorer. Return a real 0.0-1.0 "
+            "relevance score for every chunk_id in JSON."
+        ),
         store=False,
         automatic_continuation=False,
         timeout=config.timeout_seconds,
+        generation_config={"temperature": 0.0, "max_output_tokens": 512},
         response_format={"type": "text", "mime_type": "application/json", "schema": schema},
     )
     payload = json.loads(interaction.output_text or "{}")
-    return {
-        str(row["chunk_id"]): max(0.0, min(1.0, float(row["score"])))
+    parsed_scores = {
+        str(row["chunk_id"]): round(max(0.0, min(1.0, float(row["score"]))), 6)
         for row in payload.get("scores", [])
     }
+    if not parsed_scores:
+        raise RuntimeError("Gemini reranker returned empty relevance scores.")
+    return parsed_scores
 
 
 def rerank_candidates(
@@ -135,36 +209,73 @@ def rerank_candidates(
     config: RerankingConfig,
     *,
     settings: Settings | None = None,
+    date_filter_applied: bool = False,
+    date_start: str | None = None,
+    date_end: str | None = None,
+    sql_filter_applied: str | None = None,
+    scorer: GeminiRerankScorerProtocol | None = None,
 ) -> RerankOutcome:
-    """Rerank retrieved chunks when enabled; otherwise skip cleanly preserving order."""
-    pool = list(candidates[: config.candidate_count])
+    """Rerank non-temporal chunks or skip cleanly when an exact date range already matched."""
+    all_candidates = list(candidates)
+    effective_final_k = (
+        max(config.final_k, len(all_candidates))
+        if date_filter_applied
+        else config.final_k
+    )
+    pool = all_candidates if date_filter_applied else all_candidates[: config.candidate_count]
 
-    if not config.enabled:
-        comparisons = [
-            RerankComparisonItem(
-                chunk_id=c.chunk_id,
-                file_name=c.file_name,
-                record_date=c.record_date,
-                before_rank=idx,
-                after_rank=idx,
-                original_score=c.score,
-                rerank_score=c.score,
-                content_preview=c.content[:140],
+    def _build_passthrough(skip_reason: str, *, enabled_flag: bool) -> RerankOutcome:
+        kept = pool[:effective_final_k]
+        comparisons: list[RerankComparisonItem] = []
+        out_of_range = 0
+        for idx, c in enumerate(kept, start=1):
+            in_range = _is_in_date_range(c.record_date, date_start, date_end)
+            if not in_range:
+                out_of_range += 1
+            comparisons.append(
+                RerankComparisonItem(
+                    chunk_id=c.chunk_id,
+                    file_name=c.file_name,
+                    record_date=c.record_date,
+                    before_rank=idx,
+                    after_rank=idx,
+                    original_score=c.score,
+                    rerank_score=c.score,
+                    in_date_range=in_range,
+                    content_preview=c.content[:140],
+                )
             )
-            for idx, c in enumerate(pool, start=1)
-        ]
         return RerankOutcome(
-            enabled=False,
+            enabled=enabled_flag,
             skipped=True,
+            skip_reason=skip_reason,
             provider=config.provider,
             model=config.model,
             strategy=config.strategy,
             input_count=len(pool),
-            output_count=len(pool),
+            output_count=len(kept),
+            effective_final_k=effective_final_k,
+            score_threshold_applied=config.score_threshold,
+            filtered_out_count=0,
+            out_of_range_count=out_of_range,
+            date_filter_applied=date_filter_applied,
+            date_start=date_start,
+            date_end=date_end,
+            sql_filter_applied=sql_filter_applied,
             latency_ms=0.0,
-            candidates=pool,
+            candidates=kept,
             comparisons=comparisons,
         )
+
+    if not config.enabled:
+        return _build_passthrough("reranking_disabled", enabled_flag=False)
+
+    # Skip LLM/reranker when SQL date filter already returned exact requested range
+    all_in_range = bool(pool) and all(
+        _is_in_date_range(c.record_date, date_start, date_end) for c in pool
+    )
+    if date_filter_applied and (not pool or all_in_range):
+        return _build_passthrough("exact_date_range_matched", enabled_flag=True)
 
     t0 = time.perf_counter()
     if not pool:
@@ -176,6 +287,12 @@ def rerank_candidates(
             strategy=config.strategy,
             input_count=0,
             output_count=0,
+            effective_final_k=effective_final_k,
+            score_threshold_applied=config.score_threshold,
+            date_filter_applied=date_filter_applied,
+            date_start=date_start,
+            date_end=date_end,
+            sql_filter_applied=sql_filter_applied,
             latency_ms=0.0,
             candidates=[],
             comparisons=[],
@@ -187,35 +304,56 @@ def rerank_candidates(
 
     if config.provider == "gemini_reranker":
         try:
-            score_map = _gemini_listwise_scores(query, pool, config, settings=settings)
+            score_map = _gemini_relevance_scores(
+                query, pool, config, settings=settings, scorer=scorer
+            )
             for idx, cand in enumerate(pool, start=1):
-                new_score = score_map.get(cand.chunk_id, _local_cross_score(query, cand))
+                new_score = score_map.get(cand.chunk_id, 0.0)
                 scored_pairs.append((cand, idx, new_score))
         except Exception as exc:
             if config.fallback_behavior == "raise_error":
                 raise
+            logger.warning("Gemini reranker failed; keeping original retrieval order: %s", exc)
             fallback_triggered = True
             error_message = str(exc)
             for idx, cand in enumerate(pool, start=1):
                 scored_pairs.append((cand, idx, cand.score))
     else:
-        # local_cross_scorer
+        raw_scores = [c.score for c in pool]
+        lo, hi = min(raw_scores), max(raw_scores)
         for idx, cand in enumerate(pool, start=1):
-            scored_pairs.append((cand, idx, _local_cross_score(query, cand)))
+            norm_base = (
+                (cand.score - lo) / (hi - lo)
+                if (hi - lo) > 1e-12
+                else (1.0 if cand.score > 0 else 0.0)
+            )
+            scored_pairs.append(
+                (cand, idx, _local_cross_score(query, cand, normalized_base=norm_base))
+            )
 
-    # Filter by threshold and sort descending by rerank score
-    filtered = [
-        (cand, before_rank, new_score)
-        for cand, before_rank, new_score in scored_pairs
-        if new_score >= config.score_threshold
-    ]
-    filtered.sort(key=lambda item: item[2], reverse=True)
-    top = filtered[: config.final_k]
+    if fallback_triggered:
+        # Preserve original retrieval order without threshold-dropping all RRF candidates
+        filtered = list(scored_pairs)
+        filtered_out_count = 0
+    else:
+        filtered = [
+            (cand, before_rank, new_score)
+            for cand, before_rank, new_score in scored_pairs
+            if new_score >= config.score_threshold
+        ]
+        filtered_out_count = len(scored_pairs) - len(filtered)
+        filtered.sort(key=lambda item: item[2], reverse=True)
+
+    top = filtered[:effective_final_k]
 
     reranked_candidates: list[RetrievedChunkCandidate] = []
     comparisons: list[RerankComparisonItem] = []
+    out_of_range_count = 0
 
     for after_rank, (cand, before_rank, new_score) in enumerate(top, start=1):
+        in_range = _is_in_date_range(cand.record_date, date_start, date_end)
+        if not in_range:
+            out_of_range_count += 1
         updated = cand.model_copy(update={"rank": after_rank, "score": new_score})
         reranked_candidates.append(updated)
         comparisons.append(
@@ -227,6 +365,7 @@ def rerank_candidates(
                 after_rank=after_rank,
                 original_score=cand.score,
                 rerank_score=new_score,
+                in_date_range=in_range,
                 content_preview=cand.content[:140],
             )
         )
@@ -240,6 +379,14 @@ def rerank_candidates(
         strategy=config.strategy,
         input_count=len(pool),
         output_count=len(reranked_candidates),
+        effective_final_k=effective_final_k,
+        score_threshold_applied=config.score_threshold,
+        filtered_out_count=filtered_out_count,
+        out_of_range_count=out_of_range_count,
+        date_filter_applied=date_filter_applied,
+        date_start=date_start,
+        date_end=date_end,
+        sql_filter_applied=sql_filter_applied,
         latency_ms=elapsed_ms,
         fallback_triggered=fallback_triggered,
         error_message=error_message,

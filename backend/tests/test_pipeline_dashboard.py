@@ -229,11 +229,11 @@ def test_5_to_9_retrieval_k_chunking_embedding_compat_reranking_and_hybrid_weigh
         assert blocked.status_code == 409
         assert blocked.json()["detail"]["compatibility"]["reindex_required"] is True
 
-        # Test 8: Disable reranking -> skipped=True; Enabled -> skipped=False
+        # Test 8: Disable reranking -> skipped=True; Enabled -> skipped=False (non-temporal query)
         rr_off = dict(cfg_now["reranking"], enabled=False)
         res_off = client.post(
             "/api/pipeline/test-reranking",
-            json={"query": "January profit", "reranking_config": rr_off},
+            json={"query": "Profit Sheet1", "reranking_config": rr_off},
         ).json()
         assert res_off["skipped"] is True
         assert res_off["latency_ms"] == 0.0
@@ -241,7 +241,7 @@ def test_5_to_9_retrieval_k_chunking_embedding_compat_reranking_and_hybrid_weigh
         rr_on = dict(cfg_now["reranking"], enabled=True)
         res_on = client.post(
             "/api/pipeline/test-reranking",
-            json={"query": "January profit", "reranking_config": rr_on},
+            json={"query": "Profit Sheet1", "reranking_config": rr_on},
         ).json()
         assert res_on["skipped"] is False
 
