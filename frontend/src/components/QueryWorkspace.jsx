@@ -246,7 +246,11 @@ export default function QueryWorkspace({
                             {entry.response.calculation?.formatted_result ||
                               entry.response.status}
                           </span>
-                          <span>{entry.response.tokens.total_tokens} tok</span>
+                          <span>
+                            {entry.response.tokens?.usage_available === false
+                              ? "unavail"
+                              : `${entry.response.tokens?.total_tokens ?? 0} tok`}
+                          </span>
                         </div>
                       </button>
                     </li>
@@ -278,6 +282,7 @@ function ResultInspector({ response, prompt }) {
             </p>
           </div>
         </div>
+        <ExecutionDetailsCard response={response} />
         <TelemetryStrip
           tokens={tokens}
           latencyMs={response.latency_ms}
@@ -290,11 +295,12 @@ function ResultInspector({ response, prompt }) {
     );
   }
 
-  if (response.status === "unsupported" || !calc) {
+  if (response.status === "unsupported" || (!calc && response.status !== "completed")) {
     return (
       <div className="rounded-xl border border-slate-200 bg-white p-5">
         <StatusBadge tone="neutral">Unsupported Request</StatusBadge>
         <p className="mt-2 text-sm text-slate-800">{response.answer}</p>
+        <ExecutionDetailsCard response={response} />
         <TelemetryStrip
           tokens={tokens}
           latencyMs={response.latency_ms}
@@ -303,6 +309,50 @@ function ResultInspector({ response, prompt }) {
           cacheHit={response.cache_hit}
           recordCount={0}
         />
+      </div>
+    );
+  }
+
+  if (!calc) {
+    return (
+      <div className="space-y-4">
+        <div className="rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <p className="text-xs font-medium text-slate-500">{prompt}</p>
+            <StatusBadge tone="success">
+              {response.execution_mode === "rag_gemini" ? "RAG + Gemini" : "SQL Deterministic"}
+            </StatusBadge>
+          </div>
+          <p className="mt-3 whitespace-pre-line text-sm leading-relaxed text-slate-800">
+            {response.answer}
+          </p>
+          <ExecutionDetailsCard response={response} />
+          <TelemetryStrip
+            tokens={tokens}
+            latencyMs={response.latency_ms}
+            performanceMetrics={response.performance_metrics}
+            fallbackUsed={response.fallback_used}
+            cacheHit={response.cache_hit}
+            recordCount={response.sources?.length ?? 0}
+          />
+        </div>
+        {response.sources?.length > 0 && (
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <div className="mb-2 flex items-center justify-between text-xs font-semibold text-slate-800">
+              <span>Drive Source Files ({response.sources.length})</span>
+            </div>
+            <div className="flex flex-wrap gap-2 text-[11px]">
+              {response.sources.map((s) => (
+                <span
+                  key={`${s.date}-${s.drive_file_id}`}
+                  className="rounded border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-slate-700"
+                >
+                  {s.file_name} ({s.date})
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -385,6 +435,8 @@ function ResultInspector({ response, prompt }) {
           />
         </div>
 
+        <ExecutionDetailsCard response={response} />
+
         <TelemetryStrip
           tokens={tokens}
           latencyMs={response.latency_ms}
@@ -459,6 +511,53 @@ function MetricBox({ label, value }) {
   );
 }
 
+function ExecutionDetailsCard({ response }) {
+  const mode = response.execution_mode || "deterministic_sql";
+  const pathLabel =
+    mode === "deterministic_sql"
+      ? "Deterministic SQL"
+      : mode === "rag_gemini"
+      ? "RAG + Gemini"
+      : mode === "cache"
+      ? "Query Cache"
+      : "Clarification";
+
+  return (
+    <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-semibold text-slate-800">Query Execution Details</span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusBadge tone={mode === "deterministic_sql" || mode === "cache" ? "success" : "info"} showIcon={false}>
+            Path: {pathLabel}
+          </StatusBadge>
+          <StatusBadge tone={response.gemini_called ? "info" : "neutral"} showIcon={false}>
+            Gemini: {response.gemini_called ? "Called" : "Not Called (0 LLM calls)"}
+          </StatusBadge>
+          <StatusBadge tone={response.cache_hit ? "success" : "neutral"} showIcon={false}>
+            {response.cache_hit ? "Cache Hit" : "Cache Miss"}
+          </StatusBadge>
+        </div>
+      </div>
+
+      {response.route_reason && (
+        <p className="text-[11px] text-slate-600">{response.route_reason}</p>
+      )}
+
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-600">
+        <span>Drive files: {response.sources?.length ?? 0}</span>
+        <span>Data version: v{response.data_version ?? 1}</span>
+        <span>Latency: {response.latency_ms} ms</span>
+      </div>
+
+      {response.budget_status?.warnings?.length > 0 && (
+        <div className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+          {response.budget_status.warnings.join(" ")}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TelemetryStrip({
   tokens,
   latencyMs,
@@ -467,6 +566,7 @@ function TelemetryStrip({
   cacheHit = false,
   recordCount,
 }) {
+  const usageUnavailable = tokens?.usage_available === false;
   return (
     <div className="mt-4 space-y-2.5 border-t border-slate-100 pt-3 text-xs text-slate-600">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -486,16 +586,38 @@ function TelemetryStrip({
             </StatusBadge>
           )}
           <span>
-            Input: <strong className="text-slate-900">{formatNumber(tokens.input_tokens)}</strong>
+            Input:{" "}
+            <strong className="text-slate-900">
+              {usageUnavailable || tokens.input_tokens == null
+                ? "unavailable"
+                : formatNumber(tokens.input_tokens)}
+            </strong>
           </span>
           <span>
-            Output: <strong className="text-slate-900">{formatNumber(tokens.output_tokens)}</strong>
+            Output:{" "}
+            <strong className="text-slate-900">
+              {usageUnavailable || tokens.output_tokens == null
+                ? "unavailable"
+                : formatNumber(tokens.output_tokens)}
+            </strong>
           </span>
           <span>
-            Total: <strong className="text-slate-900">{formatNumber(tokens.total_tokens)}</strong>
+            Total:{" "}
+            <strong className="text-slate-900">
+              {usageUnavailable || tokens.total_tokens == null
+                ? "unavailable"
+                : formatNumber(tokens.total_tokens)}
+            </strong>
           </span>
-          <StatusBadge tone={tokens.is_estimated ? "warning" : "info"} showIcon={false}>
-            {tokens.is_estimated ? "Estimated Usage" : "Actual Gemini Usage"}
+          <StatusBadge
+            tone={usageUnavailable ? "neutral" : tokens.is_estimated ? "warning" : "info"}
+            showIcon={false}
+          >
+            {usageUnavailable
+              ? "Usage Unavailable"
+              : tokens.is_estimated
+              ? "Estimated Usage"
+              : "Actual Gemini Usage"}
           </StatusBadge>
         </div>
         <div className="flex items-center gap-3 tabular-nums text-slate-500">

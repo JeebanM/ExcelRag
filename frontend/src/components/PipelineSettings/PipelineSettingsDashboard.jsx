@@ -12,6 +12,7 @@ import {
   FileText,
   Sparkles,
   Activity,
+  Gauge,
   Settings2,
   Save,
   RotateCcw,
@@ -35,6 +36,7 @@ import {
 } from "./ContextQueryOptAdvancedSections.jsx";
 import TemporalFilteringSection from "./TemporalFilteringSection.jsx";
 import TestQueryDebugSection from "./TestQueryDebugSection.jsx";
+import TokenBudgetSection from "./TokenBudgetSection.jsx";
 import MonitoringSection from "./MonitoringSection.jsx";
 import {
   activatePipelineConfigVersion,
@@ -62,6 +64,7 @@ const SECTIONS = [
   { id: "context", label: "Context Management", icon: FileText },
   { id: "query_opt", label: "Query Optimization", icon: Sparkles },
   { id: "test_query", label: "Test Query Debug", icon: FlaskConical },
+  { id: "token_budget", label: "Token Budget & Quotas", icon: Gauge },
   { id: "monitoring", label: "Performance & Monitoring", icon: Activity },
   { id: "advanced", label: "Advanced Settings", icon: Settings2 },
 ];
@@ -556,6 +559,13 @@ export default function PipelineSettingsDashboard({ addToast }) {
               retrieval={draftConfig.retrieval}
               reranking={draftConfig.reranking}
               addToast={addToast}
+            />
+          )}
+
+          {activeSection === "token_budget" && (
+            <TokenBudgetSection
+              tokenBudget={draftConfig.token_budget}
+              onChange={(nextBudget) => updateSectionDraft("token_budget", nextBudget)}
             />
           )}
 

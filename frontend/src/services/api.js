@@ -67,6 +67,62 @@ export function syncGoogleDrive() {
   return request("/api/drive/sync", { method: "POST" });
 }
 
+export function createDriveFolder(
+  folderName = "ExcelRAG Source Files",
+  saveAsActive = true
+) {
+  return request("/api/drive/folder/create", {
+    method: "POST",
+    body: JSON.stringify({
+      folder_name: folderName,
+      save_as_active: saveAsActive,
+    }),
+  });
+}
+
+export function migrateLocalToDrive({
+  folderId = null,
+  createFolderIfMissing = false,
+  folderName = "ExcelRAG Source Files",
+  deleteLocalAfterVerify = false,
+} = {}) {
+  return request("/api/drive/migrate-local", {
+    method: "POST",
+    body: JSON.stringify({
+      folder_id: folderId,
+      create_folder_if_missing: createFolderIfMissing,
+      folder_name: folderName,
+      delete_local_after_verify: deleteLocalAfterVerify,
+    }),
+  });
+}
+
+export function cleanupLocalVerifiedFiles(confirm = false) {
+  return request("/api/drive/cleanup-local", {
+    method: "POST",
+    body: JSON.stringify({ confirm }),
+  });
+}
+
+export function fetchDriveFiles({ includeDeleted = true, limit = 500 } = {}) {
+  const params = new URLSearchParams();
+  params.set("include_deleted", String(includeDeleted));
+  params.set("limit", String(limit));
+  return request(`/api/drive/files?${params.toString()}`);
+}
+
+export function fetchIngestionLogs({ limit = 100, action = "", status = "" } = {}) {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (action) params.set("action", action);
+  if (status) params.set("status", status);
+  return request(`/api/ingestion/logs?${params.toString()}`);
+}
+
+export function retryFailedDriveFiles() {
+  return request("/api/drive/retry-failed", { method: "POST" });
+}
+
 export function generateSampleFiles() {
   return request("/api/ingestion/generate-sample", { method: "POST" });
 }
@@ -110,6 +166,24 @@ export function fetchTokenAnalytics({
   if (status) params.set("status", status);
   if (search) params.set("search", search);
   return request(`/api/analytics?${params.toString()}`);
+}
+
+export function fetchLLMUsage({
+  startDate = "",
+  endDate = "",
+  model = "",
+  operationType = "",
+  status = "",
+  limit = 100,
+} = {}) {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (startDate) params.set("start_date", startDate);
+  if (endDate) params.set("end_date", endDate);
+  if (model) params.set("model", model);
+  if (operationType) params.set("operation_type", operationType);
+  if (status) params.set("status", status);
+  return request(`/api/llm/usage?${params.toString()}`);
 }
 
 // --- Dynamic Pipeline Settings & Monitoring APIs ---
