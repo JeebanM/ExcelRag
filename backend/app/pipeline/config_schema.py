@@ -29,6 +29,7 @@ FusionAlgorithm = Literal["rrf", "weighted"]
 ContextOrdering = Literal["relevance_desc", "chronological", "reverse"]
 TruncationStrategy = Literal["drop_tail", "truncate_chunk"]
 DefaultYearBehavior = Literal["latest_data_year", "clock_year"]
+BillingTierMode = Literal["free", "paid"]
 
 
 class LLMConfig(BaseModel):
@@ -192,6 +193,25 @@ class TemporalFilteringConfig(BaseModel):
     max_files_cap: int = Field(default=366, ge=1, le=2000)
 
 
+class TokenBudgetConfig(BaseModel):
+    enabled: bool = True
+    daily_token_budget: int = Field(default=250_000, ge=1000, le=100_000_000)
+    monthly_token_budget: int = Field(default=5_000_000, ge=5000, le=1_000_000_000)
+    warning_threshold_pct: int = Field(default=70, ge=1, le=100)
+    context_reduction_threshold_pct: int = Field(default=85, ge=1, le=100)
+    sql_cache_prefer_threshold_pct: int = Field(default=95, ge=1, le=100)
+    hard_stop_threshold_pct: int = Field(default=100, ge=1, le=100)
+    max_input_context_tokens: int = Field(default=2000, ge=200, le=32000)
+    max_output_tokens: int = Field(default=512, ge=64, le=8192)
+    max_concurrent_gemini_requests: int = Field(default=5, ge=1, le=50)
+    enable_gemini_reranking: bool = True
+    enable_llm_phrasing: bool = True
+    high_usage_protection_enabled: bool = True
+    context_caching_enabled: bool = False
+    context_cache_min_tokens: int = Field(default=1500, ge=256, le=32000)
+    billing_tier: BillingTierMode = "free"
+
+
 class PipelineConfig(BaseModel):
     """Complete centralized configuration controlling the ExcelRAG pipeline."""
 
@@ -210,6 +230,7 @@ class PipelineConfig(BaseModel):
         default_factory=QueryOptimizationConfig
     )
     advanced: AdvancedSettingsConfig = Field(default_factory=AdvancedSettingsConfig)
+    token_budget: TokenBudgetConfig = Field(default_factory=TokenBudgetConfig)
 
 
 def build_default_pipeline_config(settings: Settings | None = None) -> PipelineConfig:

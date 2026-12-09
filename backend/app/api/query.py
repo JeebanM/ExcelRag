@@ -25,6 +25,13 @@ from app.config import get_settings
 from app.database.models import DailyProfit, PipelineTrace
 from app.database.repository import get_data_version, get_dataset_year_coverage
 from app.database.session import get_db
+from app.llm.budget_guard import (
+    BudgetStatus,
+    acquire_gemini_slot,
+    apply_budget_protection_to_pipeline,
+    evaluate_budget_status,
+    evaluate_context_cache_eligibility,
+)
 from app.llm.circuit_breaker import get_circuit_breaker_registry
 from app.llm.query_parser import (
     AggregationType,
@@ -41,7 +48,11 @@ from app.llm.query_parser import (
     get_effective_gemini_api_key,
     parse_natural_language_query,
 )
-from app.pipeline.config_schema import PipelineConfig
+from app.pipeline.config_schema import (
+    ContextManagementConfig,
+    PipelineConfig,
+    RerankingConfig,
+)
 from app.pipeline.config_service import get_active_pipeline_config
 from app.query_understanding.router import (
     ExecutionMode,
@@ -153,6 +164,7 @@ class QueryResponse(BaseModel):
     route_reason: str | None = None
     gemini_called: bool = False
     data_version: int = 1
+    budget_status: dict[str, Any] | None = None
 
 
 @dataclass
@@ -322,6 +334,8 @@ def _run_rag_retrieval_stages(
     temporal_parse: TemporalParseResult | None = None,
     today: date | None = None,
     llm_events: list[_PendingLLMUsageEvent] | None = None,
+    rerank_cfg: RerankingConfig | None = None,
+    context_cfg: ContextManagementConfig | None = None,
 ) -> str | None:
     """Execute configured RAG retrieval, reranking, and context construction for tracing."""
     # Avoid invoking remote Gemini embeddings automatically during /api/query if chunks aren't indexed yet.
@@ -400,10 +414,11 @@ def _run_rag_retrieval_stages(
         }
     )
 
+    eff_rerank_cfg = rerank_cfg or active_cfg.reranking
     rerank_res = rerank_candidates(
         cleaned_query,
         rag_res.candidates,
-        active_cfg.reranking,
+        eff_rerank_cfg,
         settings=settings,
         date_filter_applied=rag_res.date_filter_applied,
         date_start=rag_res.date_start,
@@ -418,7 +433,7 @@ def _run_rag_retrieval_stages(
                     model_name=(
                         rerank_res.usage.model_name
                         if rerank_res.usage is not None
-                        else active_cfg.reranking.gemini_model
+                        else eff_rerank_cfg.gemini_model
                     ),
                     usage=rerank_res.usage,
                     execution_mode="deterministic_sql",
@@ -442,7 +457,7 @@ def _run_rag_retrieval_stages(
         }
     )
 
-    ctx_cfg = active_cfg.context
+    ctx_cfg = context_cfg or active_cfg.context
     if rag_res.date_filter_applied and ctx_cfg.max_chunks < len(rerank_res.candidates):
         ctx_cfg = ctx_cfg.model_copy(update={"max_chunks": len(rerank_res.candidates)})
 
@@ -484,8 +499,17 @@ def _execute_rag_gemini_answer(
     llm_policy: LLMExecutionPolicy,
     trace_stages: list[dict[str, Any]],
     llm_events: list[_PendingLLMUsageEvent] | None = None,
+    budget_status: BudgetStatus | None = None,
 ) -> tuple[str, list[SourceFileRecord], TokenUsageMetrics, bool, str | None, int]:
     """Execute RAG retrieval + rerank + context construction + Gemini grounded reasoning."""
+    if budget_status is not None:
+        eff_ctx_cfg, eff_rerank_cfg, _ = apply_budget_protection_to_pipeline(
+            active_cfg, budget_status
+        )
+    else:
+        eff_ctx_cfg = active_cfg.context
+        eff_rerank_cfg = active_cfg.reranking
+
     rag_res = retrieve_rag_candidates(
         db,
         cleaned_query,
@@ -509,7 +533,7 @@ def _execute_rag_gemini_answer(
     rerank_res = rerank_candidates(
         cleaned_query,
         rag_res.candidates,
-        active_cfg.reranking,
+        eff_rerank_cfg,
         settings=settings,
         date_filter_applied=rag_res.date_filter_applied,
         date_start=rag_res.date_start,
@@ -525,7 +549,7 @@ def _execute_rag_gemini_answer(
                     model_name=(
                         rerank_res.usage.model_name
                         if rerank_res.usage is not None
-                        else active_cfg.reranking.gemini_model
+                        else eff_rerank_cfg.gemini_model
                     ),
                     usage=rerank_res.usage,
                     execution_mode="rag_gemini",
@@ -537,12 +561,15 @@ def _execute_rag_gemini_answer(
     ctx_res = build_rag_context(
         cleaned_query,
         rerank_res.candidates,
-        active_cfg.context,
+        eff_ctx_cfg,
         expected_year=(
             temporal_res.resolved_year
             if temporal_res and temporal_res.resolved_year
             else settings.expected_year
         ),
+    )
+    context_cache_eligible = evaluate_context_cache_eligibility(
+        ctx_res.total_context_tokens, active_cfg.token_budget
     )
 
     trace_stages.extend(
@@ -569,7 +596,11 @@ def _execute_rag_gemini_answer(
                 "stage": "Context Construction",
                 "status": "completed",
                 "duration_ms": ctx_res.latency_ms,
-                "metrics": {"included_chunks": ctx_res.included_count, "context_tokens": ctx_res.total_context_tokens},
+                "metrics": {
+                    "included_chunks": ctx_res.included_count,
+                    "context_tokens": ctx_res.total_context_tokens,
+                    "context_cache_eligible": context_cache_eligible,
+                },
             },
         ]
     )
@@ -621,6 +652,23 @@ def _execute_rag_gemini_answer(
         f"{snippet_preview}"
     )
 
+    if budget_status is not None and not budget_status.allow_nonessential_gemini:
+        budget_msg = (
+            "Gemini token budget is exhausted (>= 100% hard stop); nonessential Gemini reasoning is paused until reset. "
+            "Showing deterministic retrieved Excel excerpts instead "
+            "(exact calculations like 'total profit Jan 1 to Jan 7' continue working with zero Gemini tokens):\n"
+            f"{deterministic_summary}"
+        )
+        usage = TokenUsageMetrics(
+            model_name="rag-budget-hard-stop",
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            is_estimated=False,
+            llm_latency_ms=0,
+        )
+        return budget_msg, sources, usage, False, rag_res.sql_filter_applied, ctx_res.included_count
+
     api_key = get_effective_gemini_api_key(settings)
     model_name = llm_policy.primary_model.strip()
     breaker = get_circuit_breaker_registry()
@@ -646,19 +694,23 @@ def _execute_rag_gemini_answer(
             "properties": {"answer": {"type": "string"}},
             "required": ["answer"],
         }
-        raw_json, usage = adapter.parse_structured(
-            model=model_name,
-            system_instruction=(
-                "Answer the user's question concisely using ONLY the retrieved Excel chunks. "
-                "Cite filenames/dates from the chunks and never invent numbers."
-            ),
-            user_query=ctx_res.rendered_prompt,
-            json_schema=schema,
-            generation_config={
-                "temperature": llm_policy.temperature,
-                "max_output_tokens": llm_policy.max_output_tokens,
-            },
-        )
+        with acquire_gemini_slot(
+            active_cfg.token_budget.max_concurrent_gemini_requests,
+            timeout_seconds=min(llm_policy.timeout_seconds, 10.0),
+        ):
+            raw_json, usage = adapter.parse_structured(
+                model=model_name,
+                system_instruction=(
+                    "Answer the user's question concisely using ONLY the retrieved Excel chunks. "
+                    "Cite filenames/dates from the chunks and never invent numbers."
+                ),
+                user_query=ctx_res.rendered_prompt,
+                json_schema=schema,
+                generation_config={
+                    "temperature": llm_policy.temperature,
+                    "max_output_tokens": llm_policy.max_output_tokens,
+                },
+            )
         breaker.record_success(model_name)
         if llm_events is not None:
             llm_events.append(
@@ -782,6 +834,10 @@ def run_financial_query(
 
     latest_year, available_years = get_dataset_year_coverage(db)
     data_version = get_data_version(db)
+    budget_status = evaluate_budget_status(db, active_cfg)
+    eff_ctx_cfg, eff_rerank_cfg, eff_max_output = apply_budget_protection_to_pipeline(
+        active_cfg, budget_status
+    )
 
     # Pre-parse temporal bounds deterministically so cache keys & router have full context
     temporal_pre: TemporalParseResult | None = None
@@ -825,6 +881,7 @@ def run_financial_query(
             cached_payload["execution_mode"] = "cache"
             cached_payload["gemini_called"] = False
             cached_payload["data_version"] = data_version
+            cached_payload["budget_status"] = budget_status.model_dump()
             cached_payload["latency_ms"] = max(1, int(round(total_ms)))
             cached_payload["performance_metrics"] = PerformanceMetrics(
                 gemini_parse_ms=0.0,
@@ -903,7 +960,7 @@ def run_financial_query(
         fallback_enabled=active_cfg.llm.fallback_enabled,
         temperature=active_cfg.llm.temperature,
         top_p=active_cfg.llm.top_p,
-        max_output_tokens=active_cfg.llm.max_output_tokens,
+        max_output_tokens=eff_max_output,
         timeout_seconds=active_cfg.llm.timeout_seconds,
         max_retries=active_cfg.llm.max_retries,
         initial_backoff_seconds=active_cfg.llm.initial_backoff_seconds,
@@ -993,6 +1050,7 @@ def run_financial_query(
             route_reason=route_decision.reason,
             gemini_called=False,
             data_version=data_version,
+            budget_status=budget_status.model_dump(),
         )
         query_cache.store(
             cache_query_key,
@@ -1026,6 +1084,7 @@ def run_financial_query(
                 llm_policy=llm_policy,
                 trace_stages=trace_stages,
                 llm_events=pending_llm_events,
+                budget_status=budget_status,
             )
         )
         rag_ms = _elapsed_ms(t_rag_start)
@@ -1086,6 +1145,7 @@ def run_financial_query(
             route_reason=route_decision.reason,
             gemini_called=rag_gemini_called,
             data_version=data_version,
+            budget_status=budget_status.model_dump(),
         )
         query_cache.store(
             cache_query_key,
@@ -1110,7 +1170,7 @@ def run_financial_query(
             available_years=available_years,
             default_year_behavior=active_cfg.temporal_filtering.default_year_behavior,
             first_week_days=active_cfg.temporal_filtering.first_week_days,
-            use_llm_fallback=True,
+            use_llm_fallback=budget_status.allow_nonessential_gemini and not budget_status.prefer_sql_cache_active,
             settings=settings,
             policy=llm_policy,
         )
@@ -1149,14 +1209,53 @@ def run_financial_query(
             settings=settings,
         )
 
+    if parse_result is None and llm_adapter is None and not budget_status.allow_nonessential_gemini:
+        limit_answer = (
+            "Gemini token budget is exhausted (hard stop reached); natural-language LLM parsing is paused until reset. "
+            "You can continue running exact deterministic SQL queries without Gemini tokens, for example: "
+            "'total profit first week of January', 'average profit Q1', or 'highest profit day'."
+        )
+        limit_parsed = ParsedFinancialQuery(
+            intent="clarification_needed",
+            clarification_needed=True,
+            clarification_question=limit_answer,
+        )
+        limit_usage = TokenUsageMetrics(
+            model_name="budget-hard-stop",
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            is_estimated=False,
+            llm_latency_ms=0,
+        )
+        parse_result = QueryParseResult(
+            parsed=limit_parsed,
+            usage=limit_usage,
+            primary_model=active_cfg.llm.primary_model,
+            active_model="budget-hard-stop",
+            fallback_used=False,
+        )
+
     if parse_result is None:
         try:
-            parse_result = parse_natural_language_query(
-                cleaned_query,
-                settings=settings,
-                adapter=llm_adapter,
-                policy=llm_policy,
-            )
+            if llm_adapter is None:
+                with acquire_gemini_slot(
+                    active_cfg.token_budget.max_concurrent_gemini_requests,
+                    timeout_seconds=min(llm_policy.timeout_seconds, 10.0),
+                ):
+                    parse_result = parse_natural_language_query(
+                        cleaned_query,
+                        settings=settings,
+                        adapter=llm_adapter,
+                        policy=llm_policy,
+                    )
+            else:
+                parse_result = parse_natural_language_query(
+                    cleaned_query,
+                    settings=settings,
+                    adapter=llm_adapter,
+                    policy=llm_policy,
+                )
             pending_llm_events.append(
                 _PendingLLMUsageEvent(
                     operation_type="query_understanding",
@@ -1444,6 +1543,7 @@ def run_financial_query(
                 or (temporal_res is not None and temporal_res.parser_source == "gemini")
             ),
             data_version=data_version,
+            budget_status=budget_status.model_dump(),
         )
 
     assert parsed.start_date is not None
@@ -1524,13 +1624,27 @@ def run_financial_query(
     )
 
     if llm_adapter is None:
-        final_answer, phrased_by_llm, phrasing_usage = phrase_financial_answer(
-            cleaned_query,
-            calc,
-            settings=settings,
-            policy=llm_policy,
-            enable_llm_phrasing=payload.enable_llm_phrasing,
-        )
+        allow_phrasing = payload.enable_llm_phrasing and budget_status.allow_optional_phrasing
+        if allow_phrasing:
+            with acquire_gemini_slot(
+                active_cfg.token_budget.max_concurrent_gemini_requests,
+                timeout_seconds=min(llm_policy.timeout_seconds, 10.0),
+            ):
+                final_answer, phrased_by_llm, phrasing_usage = phrase_financial_answer(
+                    cleaned_query,
+                    calc,
+                    settings=settings,
+                    policy=llm_policy,
+                    enable_llm_phrasing=True,
+                )
+        else:
+            final_answer, phrased_by_llm, phrasing_usage = phrase_financial_answer(
+                cleaned_query,
+                calc,
+                settings=settings,
+                policy=llm_policy,
+                enable_llm_phrasing=False,
+            )
         if phrased_by_llm and phrasing_usage is not None:
             pending_llm_events.append(
                 _PendingLLMUsageEvent(
@@ -1560,6 +1674,8 @@ def run_financial_query(
             temporal_parse=temporal_res,
             today=today,
             llm_events=pending_llm_events,
+            rerank_cfg=eff_rerank_cfg,
+            context_cfg=eff_ctx_cfg,
         )
         if rag_sql_filter:
             sql_filter_desc = rag_sql_filter
@@ -1684,6 +1800,7 @@ def run_financial_query(
             or (temporal_res is not None and temporal_res.parser_source == "gemini")
         ),
         data_version=data_version,
+        budget_status=budget_status.model_dump(),
     )
 
     if llm_adapter is None:

@@ -14,6 +14,7 @@ from app.analytics.tracker import (
     get_llm_usage_summary,
 )
 from app.database.session import get_db
+from app.llm.budget_guard import evaluate_budget_status
 from app.pipeline.config_service import get_active_pipeline_config
 
 router = APIRouter(tags=["Token Analytics"])
@@ -48,7 +49,7 @@ def get_llm_usage_dashboard(
     """Return granular operation-level Gemini token usage, cache rate, errors, and cost note."""
     cfg, _ = get_active_pipeline_config(db)
     billing_tier = getattr(getattr(cfg, "token_budget", None), "billing_tier", "free")
-    return get_llm_usage_summary(
+    summary = get_llm_usage_summary(
         db,
         start_date=start_date,
         end_date=end_date,
@@ -58,3 +59,5 @@ def get_llm_usage_dashboard(
         limit=limit,
         billing_tier=billing_tier,
     )
+    summary.budget_status = evaluate_budget_status(db, cfg).model_dump()
+    return summary
