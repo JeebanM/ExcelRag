@@ -50,10 +50,6 @@ class DailyProfit(Base):
         # Single unique index serving both uniqueness enforcement and date-range retrieval.
         Index("ix_daily_profits_date", "date", unique=True),
         Index("ix_daily_profits_drive_file_id", "drive_file_id"),
-        CheckConstraint(
-            "date >= DATE '2026-01-01' AND date <= DATE '2026-12-31'",
-            name="ck_daily_profits_year_2026",
-        ),
         CheckConstraint("profit >= 0", name="ck_daily_profits_non_negative"),
     )
 
@@ -163,6 +159,7 @@ class DocumentChunk(Base):
     sheet_name: Mapped[str] = mapped_column(String(128), nullable=False, default="Sheet1")
     row_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     record_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    metric: Mapped[str] = mapped_column(String(64), nullable=False, default="profit")
     content: Mapped[str] = mapped_column(Text, nullable=False)
     token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
@@ -181,6 +178,7 @@ class DocumentChunk(Base):
     __table_args__ = (
         Index("ix_document_chunks_active_version", "is_active", "index_version"),
         Index("ix_document_chunks_record_date", "record_date"),
+        Index("ix_document_chunks_active_record_date", "is_active", "record_date"),
     )
 
 

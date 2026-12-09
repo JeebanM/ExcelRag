@@ -92,6 +92,7 @@ def reindex_all_documents(
                 sheet_name=chunk.sheet_name,
                 row_number=chunk.row_number,
                 record_date=chunk.record_date,
+                metric=str(chunk.metadata.get("metric") or "profit").strip().lower(),
                 content=chunk.content,
                 token_count=chunk.token_count,
                 metadata_json=chunk.metadata,

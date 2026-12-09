@@ -5,11 +5,39 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import extract, func, select
 from sqlalchemy.orm import Session
 
-from app.database.models import AppSetting, DailyProfit, SyncRun
+from app.database.models import AppSetting, DailyProfit, DocumentChunk, SyncRun
 from app.ingestion.excel_processor import DatasetCompleteness, compute_year_completeness
+
+
+def get_dataset_year_coverage(session: Session) -> tuple[int | None, list[int]]:
+    """Return (latest_year, sorted_available_years) from indexed data without hardcoding."""
+    years = sorted(
+        {
+            int(y)
+            for y in session.scalars(
+                select(extract("year", DailyProfit.date)).distinct()
+            ).all()
+            if y is not None
+        }
+    )
+    if not years:
+        years = sorted(
+            {
+                int(y)
+                for y in session.scalars(
+                    select(extract("year", DocumentChunk.record_date))
+                    .where(DocumentChunk.is_active.is_(True))
+                    .where(DocumentChunk.record_date.is_not(None))
+                    .distinct()
+                ).all()
+                if y is not None
+            }
+        )
+    latest = years[-1] if years else None
+    return latest, years
 
 
 def get_dataset_completeness(

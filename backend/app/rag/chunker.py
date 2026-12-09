@@ -24,6 +24,7 @@ class ChunkSourceRow:
     source_type: str
     sheet_name: str = "Sheet1"
     row_number: int = 2
+    metric: str = "profit"
 
 
 class GeneratedChunk(BaseModel):
@@ -230,6 +231,7 @@ def chunk_excel_rows(
                     "sheet_name": row.sheet_name,
                     "row_number": row.row_number,
                     "record_date": row.record_date.isoformat(),
+                    "metric": row.metric,
                     "profit": row.profit,
                     "month": row.record_date.strftime("%Y-%m"),
                     "source_type": row.source_type,
@@ -281,6 +283,7 @@ def chunk_excel_rows(
                             "strategy": config.strategy,
                             "month": month_key,
                             "sheet_name": month_key,
+                            "metric": first_row.metric,
                             "row_count": len(group),
                             "start_date": group[0].record_date.isoformat(),
                             "end_date": group[-1].record_date.isoformat(),
@@ -309,9 +312,12 @@ def chunk_excel_rows(
         if len(piece) < config.min_chunk_size and len(pieces) > 1:
             continue
         matched_date = None
-        m = re.search(r"\b(2026-\d{2}-\d{2})\b", piece)
+        m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", piece)
         if m:
-            matched_date = date.fromisoformat(m.group(1))
+            try:
+                matched_date = date.fromisoformat(m.group(1))
+            except ValueError:
+                matched_date = None
         anchor = next(
             (r for r in rows if matched_date and r.record_date == matched_date),
             rows[min(seq, len(rows) - 1)],
@@ -332,6 +338,7 @@ def chunk_excel_rows(
                     "file_name": anchor.file_name,
                     "sheet_name": anchor.sheet_name,
                     "record_date": (matched_date or anchor.record_date).isoformat(),
+                    "metric": anchor.metric,
                     "month": (matched_date or anchor.record_date).strftime("%Y-%m"),
                 },
             )
