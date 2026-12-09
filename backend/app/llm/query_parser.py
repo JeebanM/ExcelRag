@@ -187,13 +187,15 @@ def _get_system_instruction(expected_year: int) -> str:
 
 
 class TokenUsageMetrics(BaseModel):
-    """Token consumption captured from Gemini Interactions API usage metadata."""
+    """Token consumption captured from Gemini API usage metadata (never fabricated)."""
 
     model_name: str
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
-    total_tokens: int = Field(ge=0)
-    thought_tokens: int = Field(ge=0, default=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    total_tokens: int | None = Field(default=None, ge=0)
+    cached_content_tokens: int | None = Field(default=None, ge=0)
+    thought_tokens: int | None = Field(default=0, ge=0)
+    usage_available: bool = True
     is_estimated: bool = False
     llm_latency_ms: int = Field(ge=0, default=0)
 
@@ -506,6 +508,11 @@ class GoogleGenAIInteractionsAdapter:
             in_tok = int(getattr(usage, "total_input_tokens", None) or 0)
             out_tok = int(getattr(usage, "total_output_tokens", None) or 0)
             thought_tok = int(getattr(usage, "total_thought_tokens", None) or 0)
+            raw_cached = (
+                getattr(usage, "total_cached_tokens", None)
+                or getattr(usage, "cached_content_token_count", None)
+            )
+            cached_tok = int(raw_cached) if raw_cached is not None else None
             tot_tok = int(
                 getattr(usage, "total_tokens", None) or (in_tok + out_tok + thought_tok)
             )
@@ -514,20 +521,23 @@ class GoogleGenAIInteractionsAdapter:
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 total_tokens=tot_tok,
+                cached_content_tokens=cached_tok,
                 thought_tokens=thought_tok,
+                usage_available=True,
                 is_estimated=False,
                 llm_latency_ms=elapsed_ms,
             )
         else:
-            est_in = max(1, len(system_instruction + user_query) // 4)
-            est_out = max(1, len(raw_text) // 4)
+            # Never fabricate or estimate token counts when Gemini omits usage metadata
             metrics = TokenUsageMetrics(
                 model_name=model,
-                input_tokens=est_in,
-                output_tokens=est_out,
-                total_tokens=est_in + est_out,
-                thought_tokens=0,
-                is_estimated=True,
+                input_tokens=None,
+                output_tokens=None,
+                total_tokens=None,
+                cached_content_tokens=None,
+                thought_tokens=None,
+                usage_available=False,
+                is_estimated=False,
                 llm_latency_ms=elapsed_ms,
             )
 

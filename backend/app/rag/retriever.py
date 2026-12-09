@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.database.models import ChunkIndexState, DocumentChunk
 from app.database.repository import get_dataset_year_coverage
+from app.llm.query_parser import TokenUsageMetrics
 from app.pipeline.config_schema import PipelineConfig
 from app.query_understanding.temporal import TemporalParseResult, parse_temporal_query
 from app.rag.embeddings import compute_similarity, embed_texts
@@ -62,6 +63,7 @@ class RagRetrievalOutcome(BaseModel):
     capped: bool = False
     max_files_cap: int | None = None
     parsed_temporal: TemporalParseResult | None = None
+    embedding_usage: TokenUsageMetrics | None = None
     candidates: list[RetrievedChunkCandidate]
 
 
@@ -291,9 +293,11 @@ def retrieve_rag_candidates(
 
     dense_raw: dict[int, float] = {}
     dense_ms = 0.0
+    emb_usage: TokenUsageMetrics | None = None
     if run_dense:
         t_d0 = time.perf_counter()
         q_emb_res = embed_texts(queries, config.embedding, settings=settings)
+        emb_usage = q_emb_res.usage
         for q_vec in q_emb_res.vectors:
             for c in filtered_chunks:
                 if len(c.embedding_json) == len(q_vec):
@@ -478,5 +482,6 @@ def retrieve_rag_candidates(
         capped=capped,
         max_files_cap=max_cap,
         parsed_temporal=resolved_temporal,
+        embedding_usage=emb_usage,
         candidates=candidates,
     )

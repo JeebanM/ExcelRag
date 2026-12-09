@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 import json
@@ -14,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.analytics.tracker import record_query_analytics
+from app.analytics.tracker import record_llm_usage_event, record_query_analytics
 from app.calculation.answer_phrasing import (
     build_deterministic_answer,
     phrase_financial_answer,
@@ -154,6 +155,20 @@ class QueryResponse(BaseModel):
     data_version: int = 1
 
 
+@dataclass
+class _PendingLLMUsageEvent:
+    """In-memory descriptor for an operation-level LLM usage event queued for commit."""
+
+    operation_type: str
+    model_name: str
+    usage: TokenUsageMetrics | None = None
+    execution_mode: str = "deterministic_sql"
+    cache_hit: bool = False
+    latency_ms: int = 0
+    success: bool = True
+    error_code: str | None = None
+
+
 def _persist_analytics_and_trace(
     db: Session,
     *,
@@ -177,8 +192,9 @@ def _persist_analytics_and_trace(
     cache_hit: bool = False,
     trace_stages: list[dict[str, Any]] | None = None,
     total_latency_ms: float = 0.0,
+    llm_events: list[_PendingLLMUsageEvent] | None = None,
 ) -> tuple[int, int | None, float]:
-    """Persist analytics + optional pipeline trace in one DB transaction."""
+    """Persist analytics, LLM usage events, and optional pipeline trace in one DB transaction."""
     t_log_start = time.perf_counter()
     row = record_query_analytics(
         db,
@@ -193,8 +209,26 @@ def _persist_analytics_and_trace(
         result_summary=result_summary,
         status=query_status,
         error_message=error_message,
-        flush=False,
+        flush=True,
     )
+
+    tier_mode = getattr(getattr(active_cfg, "token_budget", None), "billing_tier", "free")
+    for ev in llm_events or []:
+        record_llm_usage_event(
+            db,
+            request_id=request_id,
+            operation_type=ev.operation_type,
+            execution_mode=ev.execution_mode,
+            model_name=ev.model_name,
+            usage=ev.usage,
+            query_id=row.id,
+            cache_hit=ev.cache_hit,
+            latency_ms=ev.latency_ms,
+            success=ev.success,
+            error_code=ev.error_code,
+            tier_mode=tier_mode,
+            flush=False,
+        )
 
     trace_row: PipelineTrace | None = None
     if active_cfg is not None and active_cfg.advanced.pipeline_tracing:
@@ -245,6 +279,7 @@ def _persist_error_safely(
     active_cfg: PipelineConfig | None = None,
     trace_stages: list[dict[str, Any]] | None = None,
     total_latency_ms: float = 0.0,
+    llm_events: list[_PendingLLMUsageEvent] | None = None,
 ) -> None:
     try:
         _persist_analytics_and_trace(
@@ -266,6 +301,7 @@ def _persist_error_safely(
             active_model=model_name,
             trace_stages=trace_stages,
             total_latency_ms=total_latency_ms,
+            llm_events=llm_events,
         )
     except Exception as exc:
         pipeline_logger.warning(
@@ -285,6 +321,7 @@ def _run_rag_retrieval_stages(
     trace_stages: list[dict[str, Any]],
     temporal_parse: TemporalParseResult | None = None,
     today: date | None = None,
+    llm_events: list[_PendingLLMUsageEvent] | None = None,
 ) -> str | None:
     """Execute configured RAG retrieval, reranking, and context construction for tracing."""
     # Avoid invoking remote Gemini embeddings automatically during /api/query if chunks aren't indexed yet.
@@ -318,6 +355,17 @@ def _run_rag_retrieval_stages(
         temporal_parse=temporal_parse,
         today=today,
     )
+    if llm_events is not None and rag_res.embedding_usage is not None:
+        llm_events.append(
+            _PendingLLMUsageEvent(
+                operation_type="embedding_generation",
+                model_name=rag_res.embedding_usage.model_name,
+                usage=rag_res.embedding_usage,
+                execution_mode="deterministic_sql",
+                latency_ms=max(0, int(round(rag_res.dense_latency_ms))),
+                success=True,
+            )
+        )
 
     trace_stages.append(
         {
@@ -362,6 +410,23 @@ def _run_rag_retrieval_stages(
         date_end=rag_res.date_end,
         sql_filter_applied=rag_res.sql_filter_applied,
     )
+    if llm_events is not None and not rerank_res.skipped:
+        if rerank_res.usage is not None or rerank_res.fallback_triggered:
+            llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="reranking",
+                    model_name=(
+                        rerank_res.usage.model_name
+                        if rerank_res.usage is not None
+                        else active_cfg.reranking.gemini_model
+                    ),
+                    usage=rerank_res.usage,
+                    execution_mode="deterministic_sql",
+                    latency_ms=max(0, int(round(rerank_res.latency_ms))),
+                    success=not rerank_res.fallback_triggered,
+                    error_code="RERANK_FALLBACK" if rerank_res.fallback_triggered else None,
+                )
+            )
     trace_stages.append(
         {
             "stage": "Reranking",
@@ -418,6 +483,7 @@ def _execute_rag_gemini_answer(
     today: date,
     llm_policy: LLMExecutionPolicy,
     trace_stages: list[dict[str, Any]],
+    llm_events: list[_PendingLLMUsageEvent] | None = None,
 ) -> tuple[str, list[SourceFileRecord], TokenUsageMetrics, bool, str | None, int]:
     """Execute RAG retrieval + rerank + context construction + Gemini grounded reasoning."""
     rag_res = retrieve_rag_candidates(
@@ -429,6 +495,17 @@ def _execute_rag_gemini_answer(
         temporal_parse=temporal_res,
         today=today,
     )
+    if llm_events is not None and rag_res.embedding_usage is not None:
+        llm_events.append(
+            _PendingLLMUsageEvent(
+                operation_type="embedding_generation",
+                model_name=rag_res.embedding_usage.model_name,
+                usage=rag_res.embedding_usage,
+                execution_mode="rag_gemini",
+                latency_ms=max(0, int(round(rag_res.dense_latency_ms))),
+                success=True,
+            )
+        )
     rerank_res = rerank_candidates(
         cleaned_query,
         rag_res.candidates,
@@ -440,6 +517,23 @@ def _execute_rag_gemini_answer(
         sql_filter_applied=rag_res.sql_filter_applied,
         parsed_temporal=temporal_res,
     )
+    if llm_events is not None and not rerank_res.skipped:
+        if rerank_res.usage is not None or rerank_res.fallback_triggered:
+            llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="reranking",
+                    model_name=(
+                        rerank_res.usage.model_name
+                        if rerank_res.usage is not None
+                        else active_cfg.reranking.gemini_model
+                    ),
+                    usage=rerank_res.usage,
+                    execution_mode="rag_gemini",
+                    latency_ms=max(0, int(round(rerank_res.latency_ms))),
+                    success=not rerank_res.fallback_triggered,
+                    error_code="RERANK_FALLBACK" if rerank_res.fallback_triggered else None,
+                )
+            )
     ctx_res = build_rag_context(
         cleaned_query,
         rerank_res.candidates,
@@ -566,10 +660,34 @@ def _execute_rag_gemini_answer(
             },
         )
         breaker.record_success(model_name)
+        if llm_events is not None:
+            llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="answer_generation",
+                    model_name=usage.model_name,
+                    usage=usage,
+                    execution_mode="rag_gemini",
+                    latency_ms=usage.llm_latency_ms,
+                    success=True,
+                )
+            )
         parsed_ans = json.loads(raw_json or "{}").get("answer", "").strip()
         if parsed_ans:
             return parsed_ans, sources, usage, True, rag_res.sql_filter_applied, ctx_res.included_count
     except Exception as exc:
+        if llm_events is not None:
+            err_code = getattr(exc, "error_code", exc.__class__.__name__)
+            llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="answer_generation",
+                    model_name=model_name,
+                    usage=None,
+                    execution_mode="rag_gemini",
+                    latency_ms=0,
+                    success=False,
+                    error_code=str(err_code),
+                )
+            )
         pipeline_logger.warning("RAG Gemini reasoning fell back to chunk summary: %s", exc)
 
     usage = TokenUsageMetrics(
@@ -739,7 +857,26 @@ def run_financial_query(
                         status="completed",
                     )
                 )
+            try:
+                record_llm_usage_event(
+                    db,
+                    request_id=request_id,
+                    operation_type="answer_generation",
+                    execution_mode="cache",
+                    model_name=str(
+                        cached_payload.get("active_model") or active_cfg.llm.primary_model
+                    ),
+                    usage=None,
+                    query_id=None,
+                    cache_hit=True,
+                    latency_ms=max(0, int(round(total_ms))),
+                    success=True,
+                    tier_mode=getattr(getattr(active_cfg, "token_budget", None), "billing_tier", "free"),
+                    flush=False,
+                )
                 db.commit()
+            except Exception:
+                db.rollback()
             return QueryResponse.model_validate(cached_payload)
 
     # Optional query transformation stage (zero extra LLM calls)
@@ -870,6 +1007,7 @@ def run_financial_query(
         return resp_boundary
 
     # Path B: RAG + Gemini for semantic / explanation / summary / multi-sheet text queries
+    pending_llm_events: list[_PendingLLMUsageEvent] = []
     if (
         llm_adapter is None
         and route_decision is not None
@@ -887,6 +1025,7 @@ def run_financial_query(
                 today=today,
                 llm_policy=llm_policy,
                 trace_stages=trace_stages,
+                llm_events=pending_llm_events,
             )
         )
         rag_ms = _elapsed_ms(t_rag_start)
@@ -917,6 +1056,7 @@ def run_financial_query(
             active_model=rag_usage.model_name,
             trace_stages=trace_stages,
             total_latency_ms=_elapsed_ms(t_api_start),
+            llm_events=pending_llm_events,
         )
         total_api_ms = _elapsed_ms(t_api_start)
         resp_rag = QueryResponse(
@@ -982,6 +1122,21 @@ def run_financial_query(
                 latency_ms=_elapsed_ms(t_parse_start),
                 primary_model=active_cfg.llm.primary_model,
             )
+            if temporal_res.parser_source == "gemini" and temporal_res.usage is not None:
+                pending_llm_events.append(
+                    _PendingLLMUsageEvent(
+                        operation_type="query_understanding",
+                        model_name=temporal_res.usage.model_name,
+                        usage=temporal_res.usage,
+                        execution_mode=(
+                            "clarification"
+                            if temporal_res.needs_clarification
+                            else "deterministic_sql"
+                        ),
+                        latency_ms=temporal_res.usage.llm_latency_ms,
+                        success=True,
+                    )
+                )
     elif active_cfg.temporal_filtering.enabled:
         temporal_res = parse_temporal_query(
             cleaned_query,
@@ -1001,6 +1156,20 @@ def run_financial_query(
                 settings=settings,
                 adapter=llm_adapter,
                 policy=llm_policy,
+            )
+            pending_llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="query_understanding",
+                    model_name=parse_result.usage.model_name,
+                    usage=parse_result.usage,
+                    execution_mode=(
+                        "clarification"
+                        if parse_result.parsed.intent == "clarification_needed"
+                        else "deterministic_sql"
+                    ),
+                    latency_ms=parse_result.usage.llm_latency_ms,
+                    success=True,
+                )
             )
         except GeminiConfigurationError as exc:
             total_ms = _elapsed_ms(t_api_start)
@@ -1034,6 +1203,17 @@ def run_financial_query(
                 gemini_parse_ms=gemini_ms,
                 total_api_ms=total_ms,
             )
+            pending_llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="query_understanding",
+                    model_name=active_cfg.llm.primary_model,
+                    usage=None,
+                    execution_mode="deterministic_sql",
+                    latency_ms=max(0, int(round(gemini_ms))),
+                    success=False,
+                    error_code=str(getattr(exc, "error_code", "TIMEOUT")),
+                )
+            )
             _persist_error_safely(
                 db,
                 request_id=request_id,
@@ -1047,6 +1227,7 @@ def run_financial_query(
                 active_cfg=active_cfg,
                 trace_stages=trace_stages,
                 total_latency_ms=total_ms,
+                llm_events=pending_llm_events,
             )
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -1071,6 +1252,17 @@ def run_financial_query(
                 gemini_parse_ms=gemini_ms,
                 total_api_ms=total_ms,
             )
+            pending_llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="query_understanding",
+                    model_name=active_cfg.llm.primary_model,
+                    usage=None,
+                    execution_mode="deterministic_sql",
+                    latency_ms=max(0, int(round(gemini_ms))),
+                    success=False,
+                    error_code=str(getattr(exc, "error_code", "503")),
+                )
+            )
             _persist_error_safely(
                 db,
                 request_id=request_id,
@@ -1084,6 +1276,7 @@ def run_financial_query(
                 active_cfg=active_cfg,
                 trace_stages=trace_stages,
                 total_latency_ms=total_ms,
+                llm_events=pending_llm_events,
             )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1108,6 +1301,17 @@ def run_financial_query(
                 gemini_parse_ms=gemini_ms,
                 total_api_ms=total_ms,
             )
+            pending_llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="query_understanding",
+                    model_name=active_cfg.llm.primary_model,
+                    usage=None,
+                    execution_mode="deterministic_sql",
+                    latency_ms=max(0, int(round(gemini_ms))),
+                    success=False,
+                    error_code="PARSE_ERROR",
+                )
+            )
             _persist_error_safely(
                 db,
                 request_id=request_id,
@@ -1121,6 +1325,7 @@ def run_financial_query(
                 active_cfg=active_cfg,
                 trace_stages=trace_stages,
                 total_latency_ms=total_ms,
+                llm_events=pending_llm_events,
             )
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1196,6 +1401,7 @@ def run_financial_query(
             fallback_reason=parse_result.fallback_reason,
             trace_stages=trace_stages,
             total_latency_ms=_elapsed_ms(t_api_start),
+            llm_events=pending_llm_events,
         )
         total_api_ms = _elapsed_ms(t_api_start)
         perf = PerformanceMetrics(
@@ -1325,7 +1531,18 @@ def run_financial_query(
             policy=llm_policy,
             enable_llm_phrasing=payload.enable_llm_phrasing,
         )
-        if phrasing_usage is not None and usage.total_tokens == 0:
+        if phrased_by_llm and phrasing_usage is not None:
+            pending_llm_events.append(
+                _PendingLLMUsageEvent(
+                    operation_type="answer_generation",
+                    model_name=phrasing_usage.model_name,
+                    usage=phrasing_usage,
+                    execution_mode="deterministic_sql",
+                    latency_ms=phrasing_usage.llm_latency_ms,
+                    success=True,
+                )
+            )
+        if phrasing_usage is not None and (usage.total_tokens or 0) == 0:
             usage = phrasing_usage
     else:
         final_answer = build_deterministic_answer(calc)
@@ -1342,6 +1559,7 @@ def run_financial_query(
             trace_stages=trace_stages,
             temporal_parse=temporal_res,
             today=today,
+            llm_events=pending_llm_events,
         )
         if rag_sql_filter:
             sql_filter_desc = rag_sql_filter
@@ -1394,6 +1612,7 @@ def run_financial_query(
         fallback_reason=parse_result.fallback_reason,
         trace_stages=trace_stages,
         total_latency_ms=_elapsed_ms(t_api_start),
+        llm_events=pending_llm_events,
     )
 
     total_api_ms = _elapsed_ms(t_api_start)

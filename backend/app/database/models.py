@@ -313,3 +313,41 @@ class FileIngestionLog(Base):
         Index("ix_file_ingestion_logs_drive_file_id", "drive_file_id"),
         Index("ix_file_ingestion_logs_created_at", "created_at"),
     )
+
+
+class LLMUsageEvent(Base):
+    """Granular per-operation LLM & embedding usage telemetry (never fabricates missing usage)."""
+
+    __tablename__ = "llm_usage_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    query_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    operation_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cached_content_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    thought_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    usage_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    cache_hit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    success: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tier_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="free")
+    estimated_cost_usd: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 6), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_llm_usage_events_request_id", "request_id"),
+        Index("ix_llm_usage_events_query_id", "query_id"),
+        Index("ix_llm_usage_events_operation_type", "operation_type"),
+        Index("ix_llm_usage_events_model_name", "model_name"),
+        Index("ix_llm_usage_events_created_at", "created_at"),
+    )

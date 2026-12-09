@@ -6,11 +6,14 @@ from datetime import date, datetime, timezone
 import math
 import time
 from typing import Any
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
+
+from app.analytics.tracker import record_llm_usage_event
 
 from app.calculation.answer_phrasing import build_deterministic_answer
 from app.calculation.calculator import calculate_financial_metric
@@ -528,6 +531,19 @@ def test_gemini_model(
             generation_config={"temperature": cfg.llm.temperature, "max_output_tokens": 128},
         )
         breaker.record_success(payload.model)
+        record_llm_usage_event(
+            db,
+            request_id=f"test-model-{uuid.uuid4().hex[:10]}",
+            operation_type="query_understanding",
+            execution_mode="pipeline_test",
+            model_name=usage.model_name,
+            usage=usage,
+            latency_ms=usage.llm_latency_ms,
+            success=True,
+            tier_mode=getattr(getattr(cfg, "token_budget", None), "billing_tier", "free"),
+            flush=False,
+        )
+        db.commit()
         return {
             "model": payload.model,
             "available": True,
@@ -545,6 +561,20 @@ def test_gemini_model(
             failure_threshold=cfg.advanced.circuit_breaker_failure_threshold,
             recovery_timeout_seconds=cfg.advanced.circuit_breaker_recovery_seconds,
         )
+        record_llm_usage_event(
+            db,
+            request_id=f"test-model-{uuid.uuid4().hex[:10]}",
+            operation_type="query_understanding",
+            execution_mode="pipeline_test",
+            model_name=payload.model,
+            usage=None,
+            latency_ms=max(0, int(round((time.perf_counter() - t0) * 1000.0))),
+            success=False,
+            error_code=str(err_code),
+            tier_mode=getattr(getattr(cfg, "token_budget", None), "billing_tier", "free"),
+            flush=False,
+        )
+        db.commit()
         return {
             "model": payload.model,
             "available": False,
@@ -570,6 +600,21 @@ def test_embedding_pipeline(
         res = embed_texts([payload.text], emb_cfg, settings=settings)
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if res.usage is not None:
+        record_llm_usage_event(
+            db,
+            request_id=f"test-embed-{uuid.uuid4().hex[:10]}",
+            operation_type="embedding_generation",
+            execution_mode="pipeline_test",
+            model_name=res.usage.model_name,
+            usage=res.usage,
+            latency_ms=max(0, int(round(res.latency_ms))),
+            success=True,
+            tier_mode=getattr(getattr(cfg, "token_budget", None), "billing_tier", "free"),
+            flush=False,
+        )
+        db.commit()
 
     vec = res.vectors[0] if res.vectors else []
     norm = round(math.sqrt(sum(v * v for v in vec)), 6) if vec else 0.0
@@ -687,7 +732,7 @@ def test_reranking_pipeline(
         settings=settings,
         today=date.today(),
     )
-    return rerank_candidates(
+    outcome = rerank_candidates(
         payload.query,
         retrieval.candidates,
         effective.reranking,
@@ -698,6 +743,26 @@ def test_reranking_pipeline(
         sql_filter_applied=retrieval.sql_filter_applied,
         parsed_temporal=retrieval.parsed_temporal,
     )
+    if not outcome.skipped and (outcome.usage is not None or outcome.fallback_triggered):
+        record_llm_usage_event(
+            db,
+            request_id=f"test-rerank-{uuid.uuid4().hex[:10]}",
+            operation_type="reranking",
+            execution_mode="pipeline_test",
+            model_name=(
+                outcome.usage.model_name
+                if outcome.usage is not None
+                else effective.reranking.gemini_model
+            ),
+            usage=outcome.usage,
+            latency_ms=max(0, int(round(outcome.latency_ms))),
+            success=not outcome.fallback_triggered,
+            error_code="RERANK_FALLBACK" if outcome.fallback_triggered else None,
+            tier_mode=getattr(getattr(cfg, "token_budget", None), "billing_tier", "free"),
+            flush=False,
+        )
+        db.commit()
+    return outcome
 
 
 @router.post("/api/pipeline/test-query", response_model=TestQueryDebugResponse)

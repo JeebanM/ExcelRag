@@ -13,7 +13,7 @@ from google.genai import types
 from pydantic import BaseModel
 
 from app.config import Settings
-from app.llm.query_parser import get_effective_gemini_api_key
+from app.llm.query_parser import TokenUsageMetrics, get_effective_gemini_api_key
 from app.pipeline.config_schema import RerankingConfig
 from app.query_understanding.temporal import TemporalParseResult
 from app.rag.retriever import RetrievedChunkCandidate
@@ -64,6 +64,7 @@ class RerankOutcome(BaseModel):
     date_end: str | None = None
     sql_filter_applied: str | None = None
     parsed_temporal: TemporalParseResult | None = None
+    usage: TokenUsageMetrics | None = None
     latency_ms: float
     fallback_triggered: bool = False
     error_message: str | None = None
@@ -121,7 +122,7 @@ def _gemini_relevance_scores(
     *,
     settings: Settings | None = None,
     scorer: GeminiRerankScorerProtocol | None = None,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], TokenUsageMetrics | None]:
     items = [
         {
             "chunk_id": c.chunk_id,
@@ -133,16 +134,28 @@ def _gemini_relevance_scores(
     ]
 
     if scorer is not None:
+        t_sc = time.perf_counter()
         raw_scores = scorer.score_candidates(
             query=query,
             items=items,
             model=config.model,
             timeout_seconds=config.timeout_seconds,
         )
-        return {
-            str(k): round(max(0.0, min(1.0, float(v))), 6)
-            for k, v in raw_scores.items()
-        }
+        return (
+            {
+                str(k): round(max(0.0, min(1.0, float(v))), 6)
+                for k, v in raw_scores.items()
+            },
+            TokenUsageMetrics(
+                model_name=config.model,
+                input_tokens=None,
+                output_tokens=None,
+                total_tokens=None,
+                usage_available=False,
+                is_estimated=False,
+                llm_latency_ms=max(1, int((time.perf_counter() - t_sc) * 1000)),
+            ),
+        )
 
     api_key = get_effective_gemini_api_key(settings)
     if not api_key:
@@ -182,6 +195,7 @@ def _gemini_relevance_scores(
         "required": ["scores"],
     }
 
+    t_call = time.perf_counter()
     interaction = client.interactions.create(
         model=config.model,
         input=prompt,
@@ -195,6 +209,35 @@ def _gemini_relevance_scores(
         generation_config={"temperature": 0.0, "max_output_tokens": 512},
         response_format={"type": "text", "mime_type": "application/json", "schema": schema},
     )
+    call_ms = max(1, int((time.perf_counter() - t_call) * 1000))
+    u = getattr(interaction, "usage", None)
+    if u is not None:
+        in_tok = int(getattr(u, "total_input_tokens", None) or 0)
+        out_tok = int(getattr(u, "total_output_tokens", None) or 0)
+        thought_tok = int(getattr(u, "total_thought_tokens", None) or 0)
+        cached_raw = getattr(u, "total_cached_tokens", None) or getattr(u, "cached_content_token_count", None)
+        rerank_usage = TokenUsageMetrics(
+            model_name=config.model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            total_tokens=int(getattr(u, "total_tokens", None) or (in_tok + out_tok + thought_tok)),
+            cached_content_tokens=int(cached_raw) if cached_raw is not None else None,
+            thought_tokens=thought_tok,
+            usage_available=True,
+            is_estimated=False,
+            llm_latency_ms=call_ms,
+        )
+    else:
+        rerank_usage = TokenUsageMetrics(
+            model_name=config.model,
+            input_tokens=None,
+            output_tokens=None,
+            total_tokens=None,
+            usage_available=False,
+            is_estimated=False,
+            llm_latency_ms=call_ms,
+        )
+
     payload = json.loads(interaction.output_text or "{}")
     parsed_scores = {
         str(row["chunk_id"]): round(max(0.0, min(1.0, float(row["score"]))), 6)
@@ -202,7 +245,7 @@ def _gemini_relevance_scores(
     }
     if not parsed_scores:
         raise RuntimeError("Gemini reranker returned empty relevance scores.")
-    return parsed_scores
+    return parsed_scores, rerank_usage
 
 
 def rerank_candidates(
@@ -305,11 +348,12 @@ def rerank_candidates(
 
     fallback_triggered = False
     error_message: str | None = None
+    rerank_usage: TokenUsageMetrics | None = None
     scored_pairs: list[tuple[RetrievedChunkCandidate, int, float]] = []
 
     if config.provider == "gemini_reranker":
         try:
-            score_map = _gemini_relevance_scores(
+            score_map, rerank_usage = _gemini_relevance_scores(
                 query, pool, config, settings=settings, scorer=scorer
             )
             for idx, cand in enumerate(pool, start=1):
@@ -393,6 +437,7 @@ def rerank_candidates(
         date_end=date_end,
         sql_filter_applied=sql_filter_applied,
         parsed_temporal=parsed_temporal,
+        usage=rerank_usage,
         latency_ms=elapsed_ms,
         fallback_triggered=fallback_triggered,
         error_message=error_message,

@@ -10,8 +10,17 @@ from pydantic import BaseModel
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
-from app.database.models import QueryAnalytic
+from app.database.models import LLMUsageEvent, QueryAnalytic
 from app.llm.query_parser import ParsedFinancialQuery, TokenUsageMetrics
+
+# Reference per-1M token USD pricing used ONLY when billing_tier='paid' and usage_available=True.
+_PAID_TIER_RATES_PER_1M: dict[str, tuple[float, float]] = {
+    "gemini-3.8-flash": (0.15, 0.60),
+    "gemini-3.5-flash": (0.15, 0.60),
+    "gemini-3.5-flash-lite": (0.075, 0.30),
+    "gemini-embedding-001": (0.02, 0.0),
+    "gemini-embedding-2": (0.02, 0.0),
+}
 
 
 class AggregateTokenStats(BaseModel):
@@ -84,11 +93,15 @@ def record_query_analytics(
         end_date=parsed.end_date if parsed is not None else None,
         parsed_payload=parsed_dict,
         model_name=usage.model_name if usage is not None else model_name,
-        input_tokens=usage.input_tokens if usage is not None else 0,
-        output_tokens=usage.output_tokens if usage is not None else 0,
-        total_tokens=usage.total_tokens if usage is not None else 0,
-        thought_tokens=usage.thought_tokens if usage is not None else 0,
-        is_estimated=usage.is_estimated if usage is not None else True,
+        input_tokens=(usage.input_tokens or 0) if usage is not None else 0,
+        output_tokens=(usage.output_tokens or 0) if usage is not None else 0,
+        total_tokens=(usage.total_tokens or 0) if usage is not None else 0,
+        thought_tokens=(usage.thought_tokens or 0) if usage is not None else 0,
+        is_estimated=(
+            usage.is_estimated
+            if usage is not None and usage.usage_available
+            else True
+        ),
         latency_ms=latency_ms,
         retrieved_record_count=retrieved_record_count,
         is_range_complete=is_range_complete,
@@ -101,6 +114,86 @@ def record_query_analytics(
     if flush:
         session.flush()
     return row
+
+
+def compute_estimated_cost_usd(
+    *,
+    model_name: str,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    usage_available: bool,
+    tier_mode: str = "free",
+) -> Decimal | None:
+    """Return $0 on free tier, rate-card estimate on paid tier, or None when usage unavailable."""
+    if tier_mode == "free":
+        return Decimal("0.000000")
+    if not usage_available or input_tokens is None:
+        return None
+    in_rate, out_rate = _PAID_TIER_RATES_PER_1M.get(model_name, (0.15, 0.60))
+    out_tok = output_tokens or 0
+    cost = ((input_tokens * in_rate) + (out_tok * out_rate)) / 1_000_000.0
+    return Decimal(f"{cost:.6f}")
+
+
+def record_llm_usage_event(
+    session: Session,
+    *,
+    request_id: str,
+    operation_type: str,
+    execution_mode: str,
+    model_name: str,
+    usage: TokenUsageMetrics | None = None,
+    query_id: int | None = None,
+    cache_hit: bool = False,
+    latency_ms: int = 0,
+    success: bool = True,
+    error_code: str | None = None,
+    tier_mode: str = "free",
+    flush: bool = True,
+) -> LLMUsageEvent:
+    """Persist granular operation-level usage without fabricating unavailable token counts."""
+    usage_avail = bool(usage is not None and usage.usage_available)
+    in_tok = usage.input_tokens if usage_avail and usage is not None else None
+    out_tok = usage.output_tokens if usage_avail and usage is not None else None
+    tot_tok = usage.total_tokens if usage_avail and usage is not None else None
+    cached_tok = usage.cached_content_tokens if usage_avail and usage is not None else None
+    thought_tok = usage.thought_tokens if usage_avail and usage is not None else None
+    eff_latency = (
+        usage.llm_latency_ms
+        if usage is not None and usage.llm_latency_ms > 0
+        else max(0, int(latency_ms))
+    )
+    est_cost = compute_estimated_cost_usd(
+        model_name=model_name,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        usage_available=usage_avail,
+        tier_mode=tier_mode,
+    )
+
+    event = LLMUsageEvent(
+        request_id=request_id,
+        query_id=query_id,
+        operation_type=operation_type,
+        execution_mode=execution_mode,
+        model_name=model_name,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        total_tokens=tot_tok,
+        cached_content_tokens=cached_tok,
+        thought_tokens=thought_tok,
+        usage_available=usage_avail,
+        cache_hit=cache_hit,
+        latency_ms=eff_latency,
+        success=success,
+        error_code=error_code,
+        tier_mode=tier_mode,
+        estimated_cost_usd=est_cost,
+    )
+    session.add(event)
+    if flush:
+        session.flush()
+    return event
 
 
 def get_analytics_summary(

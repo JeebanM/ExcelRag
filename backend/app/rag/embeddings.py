@@ -15,7 +15,7 @@ from google.genai import types
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
-from app.llm.query_parser import get_effective_gemini_api_key
+from app.llm.query_parser import TokenUsageMetrics, get_effective_gemini_api_key
 from app.pipeline.config_schema import EmbeddingConfig, SimilarityMetric
 
 
@@ -31,6 +31,7 @@ class EmbeddingBatchResult(BaseModel):
     cache_hits: int
     cache_misses: int
     latency_ms: float
+    usage: TokenUsageMetrics | None = None
 
 
 class _LRUEmbeddingCache:
@@ -100,7 +101,8 @@ def _gemini_embed_batch(
     texts: Sequence[str],
     config: EmbeddingConfig,
     settings: Settings | None = None,
-) -> list[list[float]]:
+) -> tuple[list[list[float]], TokenUsageMetrics]:
+    t0 = time.perf_counter()
     api_key = get_effective_gemini_api_key(settings)
     if not api_key:
         raise EmbeddingError(
@@ -118,6 +120,9 @@ def _gemini_embed_batch(
 
     embed_cfg = types.EmbedContentConfig(output_dimensionality=config.dimensions)
     out_vectors: list[list[float]] = []
+    any_usage = False
+    total_in = 0
+    total_tok = 0
 
     for start in range(0, len(texts), config.batch_size):
         batch = [t[: config.max_input_tokens * 4] for t in texts[start : start + config.batch_size]]
@@ -126,6 +131,16 @@ def _gemini_embed_batch(
             contents=batch,
             config=embed_cfg,
         )
+        u_meta = getattr(response, "usage_metadata", None) or getattr(response, "usage", None)
+        if u_meta is not None:
+            any_usage = True
+            p_tok = getattr(u_meta, "prompt_token_count", None) or getattr(u_meta, "total_input_tokens", None)
+            t_tok = getattr(u_meta, "total_token_count", None) or getattr(u_meta, "total_tokens", None)
+            if p_tok is not None:
+                total_in += int(p_tok)
+            if t_tok is not None:
+                total_tok += int(t_tok)
+
         embeddings = getattr(response, "embeddings", None) or []
         for item in embeddings:
             values = [float(v) for v in (getattr(item, "values", None) or [])]
@@ -137,7 +152,19 @@ def _gemini_embed_batch(
         raise EmbeddingError(
             f"Expected {len(texts)} embeddings from Gemini, received {len(out_vectors)}."
         )
-    return out_vectors
+    elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+    usage_metrics = TokenUsageMetrics(
+        model_name=config.model,
+        input_tokens=total_in if any_usage else None,
+        output_tokens=0 if any_usage else None,
+        total_tokens=(total_tok or total_in) if any_usage else None,
+        cached_content_tokens=None,
+        thought_tokens=0 if any_usage else None,
+        usage_available=any_usage,
+        is_estimated=False,
+        llm_latency_ms=elapsed_ms,
+    )
+    return out_vectors, usage_metrics
 
 
 def embed_texts(
@@ -173,6 +200,7 @@ def embed_texts(
                 continue
         missing_indices.append(idx)
 
+    emb_usage: TokenUsageMetrics | None = None
     if missing_indices:
         missing_texts = [texts[i] for i in missing_indices]
         if config.provider == "local_tfidf":
@@ -181,7 +209,7 @@ def embed_texts(
                 for txt in missing_texts
             ]
         elif config.provider == "google_gemini":
-            computed = _gemini_embed_batch(missing_texts, config, settings=settings)
+            computed, emb_usage = _gemini_embed_batch(missing_texts, config, settings=settings)
         else:
             raise EmbeddingError(f"Unsupported embedding provider '{config.provider}'.")
 
@@ -203,6 +231,7 @@ def embed_texts(
         cache_hits=cache_hits,
         cache_misses=len(missing_indices),
         latency_ms=elapsed_ms,
+        usage=emb_usage,
     )
 
 
