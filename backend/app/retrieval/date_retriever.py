@@ -50,7 +50,7 @@ def retrieve_records_by_date_range(
     start_date: date,
     end_date: date,
     aggregation_type: AggregationType,
-    expected_year: int = 2026,
+    expected_year: int | None = 2026,
 ) -> RetrievalResult:
     """Retrieve only records within [start_date, end_date] via parameterized SQL."""
     if start_date > end_date:
@@ -58,13 +58,14 @@ def retrieve_records_by_date_range(
             f"start_date ({start_date.isoformat()}) must be <= end_date ({end_date.isoformat()})."
         )
 
-    year_start = date(expected_year, 1, 1)
-    year_end = date(expected_year, 12, 31)
-    if start_date < year_start or end_date > year_end:
-        raise RetrievalValidationError(
-            f"Requested range {start_date.isoformat()}..{end_date.isoformat()} is outside "
-            f"expected {expected_year} bounds ({year_start.isoformat()}..{year_end.isoformat()})."
-        )
+    if expected_year is not None:
+        year_start = date(expected_year, 1, 1)
+        year_end = date(expected_year, 12, 31)
+        if start_date < year_start or end_date > year_end:
+            raise RetrievalValidationError(
+                f"Requested range {start_date.isoformat()}..{end_date.isoformat()} is outside "
+                f"expected {expected_year} bounds ({year_start.isoformat()}..{year_end.isoformat()})."
+            )
 
     stmt = (
         select(

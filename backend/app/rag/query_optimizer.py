@@ -49,6 +49,7 @@ class QueryResponseCache:
         relevant = {
             "llm": config.llm.model_dump(mode="json"),
             "retrieval": config.retrieval.model_dump(mode="json"),
+            "temporal_filtering": config.temporal_filtering.model_dump(mode="json"),
             "reranking": config.reranking.model_dump(mode="json"),
             "hybrid": config.hybrid.model_dump(mode="json"),
             "context": config.context.model_dump(mode="json"),
@@ -171,6 +172,10 @@ def estimate_optimization_overhead(cfg: QueryOptimizationConfig) -> tuple[int, i
 def transform_query_deterministically(
     query: str,
     cfg: QueryOptimizationConfig,
+    *,
+    resolved_year: int | None = None,
+    date_start: str | None = None,
+    date_end: str | None = None,
 ) -> QueryTransformOutcome:
     """Apply lightweight deterministic query transformations without unnecessary LLM calls."""
     t0 = time.perf_counter()
@@ -192,22 +197,17 @@ def transform_query_deterministically(
         applied.append("query_rewriting")
 
     if cfg.query_expansion:
-        expansions = {
-            "first week": "2026-01-01 2026-01-07",
-            "january": "2026-01",
-            "february": "2026-02",
-            "march": "2026-03",
-            "april": "2026-04",
-            "may": "2026-05",
-            "june": "2026-06",
-            "july": "2026-07",
-            "august": "2026-08",
-            "september": "2026-09",
-            "october": "2026-10",
-            "november": "2026-11",
-            "december": "2026-12",
-        }
-        extra_terms = [v for k, v in expansions.items() if k in cleaned.lower()]
+        extra_terms: list[str] = []
+        if date_start and date_end:
+            extra_terms.extend([date_start, date_end])
+        if resolved_year is not None:
+            month_names = (
+                "january", "february", "march", "april", "may", "june",
+                "july", "august", "september", "october", "november", "december",
+            )
+            for idx, m_name in enumerate(month_names, start=1):
+                if m_name in cleaned.lower():
+                    extra_terms.append(f"{resolved_year}-{idx:02d}")
         if extra_terms:
             variants.append(f"{cleaned} {' '.join(extra_terms)}")
         applied.append("query_expansion")

@@ -15,9 +15,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.analytics.tracker import record_query_analytics
+from app.calculation.answer_phrasing import (
+    build_deterministic_answer,
+    phrase_financial_answer,
+)
 from app.calculation.calculator import calculate_financial_metric
 from app.config import get_settings
 from app.database.models import PipelineTrace
+from app.database.repository import get_dataset_year_coverage
 from app.database.session import get_db
 from app.llm.query_parser import (
     AggregationType,
@@ -28,11 +33,13 @@ from app.llm.query_parser import (
     InteractionsAdapterProtocol,
     LLMExecutionPolicy,
     ParsedFinancialQuery,
+    QueryParseResult,
     TokenUsageMetrics,
     parse_natural_language_query,
 )
 from app.pipeline.config_schema import PipelineConfig
 from app.pipeline.config_service import get_active_pipeline_config
+from app.query_understanding.temporal import TemporalParseResult, parse_temporal_query
 from app.rag.context_builder import build_rag_context
 from app.rag.query_optimizer import (
     get_query_cache,
@@ -52,6 +59,11 @@ pipeline_logger = logging.getLogger("excelrag.pipeline")
 def get_llm_adapter() -> InteractionsAdapterProtocol | None:
     """FastAPI dependency hook allowing tests to inject a deterministic LLM adapter."""
     return None
+
+
+def get_current_date() -> date:
+    """FastAPI dependency injecting current calendar date so temporal logic stays testable."""
+    return date.today()
 
 
 def _elapsed_ms(start: float, end: float | None = None) -> float:
@@ -124,6 +136,9 @@ class QueryResponse(BaseModel):
     fallback_reason: str | None = None
     cache_hit: bool = False
     pipeline_trace_id: int | None = None
+    temporal_parse: TemporalParseResult | None = None
+    sql_filter_applied: str | None = None
+    answer_phrased_by_llm: bool = False
 
 
 def _persist_analytics_and_trace(
@@ -255,7 +270,9 @@ def _run_rag_retrieval_stages(
     settings: Any,
     transformed_queries: list[str],
     trace_stages: list[dict[str, Any]],
-) -> None:
+    temporal_parse: TemporalParseResult | None = None,
+    today: date | None = None,
+) -> str | None:
     """Execute configured RAG retrieval, reranking, and context construction for tracing."""
     # Avoid invoking remote Gemini embeddings automatically during /api/query if chunks aren't indexed yet.
     if active_cfg.embedding.provider == "google_gemini":
@@ -277,7 +294,7 @@ def _run_rag_retrieval_stages(
                     {"stage": "Context Construction", "status": "skipped", "duration_ms": 0.0, "metrics": {}},
                 ]
             )
-            return
+            return None
 
     rag_res = retrieve_rag_candidates(
         db,
@@ -285,6 +302,8 @@ def _run_rag_retrieval_stages(
         active_cfg,
         settings=settings,
         query_variants=transformed_queries,
+        temporal_parse=temporal_parse,
+        today=today,
     )
 
     trace_stages.append(
@@ -295,6 +314,7 @@ def _run_rag_retrieval_stages(
             "metrics": {
                 "candidates": rag_res.dense_candidates,
                 "metric": active_cfg.retrieval.similarity_metric,
+                "sql_filter": rag_res.sql_filter_applied,
             },
         }
     )
@@ -314,6 +334,7 @@ def _run_rag_retrieval_stages(
             "metrics": {
                 "algorithm": rag_res.fusion_algorithm or rag_res.retrieval_method,
                 "final_k": rag_res.final_count,
+                "date_filter_applied": rag_res.date_filter_applied,
             },
         }
     )
@@ -323,6 +344,10 @@ def _run_rag_retrieval_stages(
         rag_res.candidates,
         active_cfg.reranking,
         settings=settings,
+        date_filter_applied=rag_res.date_filter_applied,
+        date_start=rag_res.date_start,
+        date_end=rag_res.date_end,
+        sql_filter_applied=rag_res.sql_filter_applied,
     )
     trace_stages.append(
         {
@@ -331,6 +356,7 @@ def _run_rag_retrieval_stages(
             "duration_ms": rerank_res.latency_ms,
             "metrics": {
                 "provider": rerank_res.provider,
+                "skip_reason": rerank_res.skip_reason,
                 "input_count": rerank_res.input_count,
                 "output_count": rerank_res.output_count,
                 "fallback_triggered": rerank_res.fallback_triggered,
@@ -338,11 +364,19 @@ def _run_rag_retrieval_stages(
         }
     )
 
+    ctx_cfg = active_cfg.context
+    if rag_res.date_filter_applied and ctx_cfg.max_chunks < len(rerank_res.candidates):
+        ctx_cfg = ctx_cfg.model_copy(update={"max_chunks": len(rerank_res.candidates)})
+
     ctx_res = build_rag_context(
         cleaned_query,
         rerank_res.candidates,
-        active_cfg.context,
-        expected_year=settings.expected_year,
+        ctx_cfg,
+        expected_year=(
+            temporal_parse.resolved_year
+            if temporal_parse and temporal_parse.resolved_year
+            else settings.expected_year
+        ),
     )
     trace_stages.append(
         {
@@ -357,6 +391,61 @@ def _run_rag_retrieval_stages(
             },
         }
     )
+    return rag_res.sql_filter_applied
+
+
+def _temporal_to_query_parse_result(
+    temporal: TemporalParseResult,
+    *,
+    latency_ms: float,
+    primary_model: str,
+) -> QueryParseResult:
+    op_map: dict[str, AggregationType] = {
+        "sum": "SUM",
+        "avg": "AVG",
+        "max": "MAX",
+        "min": "MIN",
+        "list": "COUNT",
+        "compare": "SUM",
+        "none": "SUM",
+    }
+    if temporal.needs_clarification:
+        parsed = ParsedFinancialQuery(
+            intent="clarification_needed",
+            aggregation_type=None,
+            start_date=None,
+            end_date=None,
+            year=temporal.resolved_year,
+            clarification_needed=True,
+            clarification_question=temporal.clarification_question,
+        )
+    else:
+        assert temporal.date_start is not None and temporal.date_end is not None
+        parsed = ParsedFinancialQuery(
+            intent="financial_query",
+            aggregation_type=op_map.get(temporal.operation, "SUM"),
+            start_date=temporal.date_start,
+            end_date=temporal.date_end,
+            year=temporal.date_end.year,
+            clarification_needed=False,
+        )
+    usage = temporal.usage or TokenUsageMetrics(
+        model_name=f"temporal-{temporal.parser_source}",
+        input_tokens=0,
+        output_tokens=0,
+        total_tokens=0,
+        thought_tokens=0,
+        is_estimated=False,
+        llm_latency_ms=max(0, int(round(latency_ms))),
+    )
+    return QueryParseResult(
+        parsed=parsed,
+        usage=usage,
+        primary_model=primary_model,
+        active_model=usage.model_name,
+        fallback_used=False,
+        attempts_made=1 if temporal.parser_source == "gemini" else 0,
+    )
 
 
 @router.post("/api/query", response_model=QueryResponse)
@@ -364,6 +453,7 @@ def run_financial_query(
     payload: QueryRequest,
     db: Session = Depends(get_db),
     llm_adapter: InteractionsAdapterProtocol | None = Depends(get_llm_adapter),
+    today: date = Depends(get_current_date),
 ) -> QueryResponse:
     """Execute dynamic RAG-configured query pipeline with deterministic SQL + Python math."""
     settings = get_settings()
@@ -425,9 +515,13 @@ def run_financial_query(
                 db.commit()
             return QueryResponse.model_validate(cached_payload)
 
+    latest_year, available_years = get_dataset_year_coverage(db)
+
     # Optional query transformation stage (zero extra LLM calls)
     transform_res = transform_query_deterministically(
-        cleaned_query, active_cfg.query_optimization
+        cleaned_query,
+        active_cfg.query_optimization,
+        resolved_year=latest_year or settings.expected_year,
     )
     trace_stages.append(
         {
@@ -457,138 +551,174 @@ def run_financial_query(
         system_instruction_override=active_cfg.context.system_instruction or None,
     )
 
+    temporal_res: TemporalParseResult | None = None
+    parse_result: QueryParseResult | None = None
     t_parse_start = time.perf_counter()
-    try:
-        parse_result = parse_natural_language_query(
+
+    if llm_adapter is None and active_cfg.temporal_filtering.enabled:
+        temporal_res = parse_temporal_query(
             cleaned_query,
+            today=today,
+            latest_data_year=latest_year,
+            available_years=available_years,
+            default_year_behavior=active_cfg.temporal_filtering.default_year_behavior,
+            first_week_days=active_cfg.temporal_filtering.first_week_days,
+            use_llm_fallback=True,
             settings=settings,
-            adapter=llm_adapter,
             policy=llm_policy,
         )
-    except GeminiConfigurationError as exc:
-        total_ms = _elapsed_ms(t_api_start)
-        _log_stage(
-            "pipeline_error",
-            request_id,
-            error_type="GeminiConfigurationError",
-            http_status=503,
-            total_api_ms=total_ms,
+        if temporal_res.needs_clarification or (
+            temporal_res.date_start is not None and temporal_res.date_end is not None
+        ):
+            parse_result = _temporal_to_query_parse_result(
+                temporal_res,
+                latency_ms=_elapsed_ms(t_parse_start),
+                primary_model=active_cfg.llm.primary_model,
+            )
+    elif active_cfg.temporal_filtering.enabled:
+        temporal_res = parse_temporal_query(
+            cleaned_query,
+            today=today,
+            latest_data_year=latest_year,
+            available_years=available_years,
+            default_year_behavior=active_cfg.temporal_filtering.default_year_behavior,
+            first_week_days=active_cfg.temporal_filtering.first_week_days,
+            use_llm_fallback=False,
+            settings=settings,
         )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
-    except GeminiTimeoutError as exc:
-        gemini_ms = _elapsed_ms(t_parse_start)
-        total_ms = _elapsed_ms(t_api_start)
-        trace_stages.append(
-            {
-                "stage": "LLM Generation",
-                "status": "failed",
-                "duration_ms": gemini_ms,
-                "metrics": {"error": str(exc)},
-            }
-        )
-        _log_stage(
-            "pipeline_error",
-            request_id,
-            error_type="GeminiTimeoutError",
-            http_status=504,
-            gemini_parse_ms=gemini_ms,
-            total_api_ms=total_ms,
-        )
-        _persist_error_safely(
-            db,
-            request_id=request_id,
-            user_query=cleaned_query,
-            parsed=None,
-            usage=None,
-            model_name=active_cfg.llm.primary_model,
-            latency_ms=max(1, int(round(total_ms))),
-            query_status="timeout",
-            error_message=str(exc),
-            active_cfg=active_cfg,
-            trace_stages=trace_stages,
-            total_latency_ms=total_ms,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail=str(exc),
-        ) from exc
-    except GeminiServiceUnavailableError as exc:
-        gemini_ms = _elapsed_ms(t_parse_start)
-        total_ms = _elapsed_ms(t_api_start)
-        trace_stages.append(
-            {
-                "stage": "LLM Generation",
-                "status": "failed",
-                "duration_ms": gemini_ms,
-                "metrics": {"error": str(exc)},
-            }
-        )
-        _log_stage(
-            "pipeline_error",
-            request_id,
-            error_type="GeminiServiceUnavailableError",
-            http_status=503,
-            gemini_parse_ms=gemini_ms,
-            total_api_ms=total_ms,
-        )
-        _persist_error_safely(
-            db,
-            request_id=request_id,
-            user_query=cleaned_query,
-            parsed=None,
-            usage=None,
-            model_name=active_cfg.llm.primary_model,
-            latency_ms=max(1, int(round(total_ms))),
-            query_status="unavailable",
-            error_message=str(exc),
-            active_cfg=active_cfg,
-            trace_stages=trace_stages,
-            total_latency_ms=total_ms,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
-    except GeminiQueryParseError as exc:
-        gemini_ms = _elapsed_ms(t_parse_start)
-        total_ms = _elapsed_ms(t_api_start)
-        trace_stages.append(
-            {
-                "stage": "LLM Generation",
-                "status": "failed",
-                "duration_ms": gemini_ms,
-                "metrics": {"error": str(exc)},
-            }
-        )
-        _log_stage(
-            "pipeline_error",
-            request_id,
-            error_type="GeminiQueryParseError",
-            http_status=422,
-            gemini_parse_ms=gemini_ms,
-            total_api_ms=total_ms,
-        )
-        _persist_error_safely(
-            db,
-            request_id=request_id,
-            user_query=cleaned_query,
-            parsed=None,
-            usage=None,
-            model_name=active_cfg.llm.primary_model,
-            latency_ms=max(1, int(round(total_ms))),
-            query_status="rejected",
-            error_message=str(exc),
-            active_cfg=active_cfg,
-            trace_stages=trace_stages,
-            total_latency_ms=total_ms,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
-        ) from exc
+
+    if parse_result is None:
+        try:
+            parse_result = parse_natural_language_query(
+                cleaned_query,
+                settings=settings,
+                adapter=llm_adapter,
+                policy=llm_policy,
+            )
+        except GeminiConfigurationError as exc:
+            total_ms = _elapsed_ms(t_api_start)
+            _log_stage(
+                "pipeline_error",
+                request_id,
+                error_type="GeminiConfigurationError",
+                http_status=503,
+                total_api_ms=total_ms,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        except GeminiTimeoutError as exc:
+            gemini_ms = _elapsed_ms(t_parse_start)
+            total_ms = _elapsed_ms(t_api_start)
+            trace_stages.append(
+                {
+                    "stage": "LLM Generation",
+                    "status": "failed",
+                    "duration_ms": gemini_ms,
+                    "metrics": {"error": str(exc)},
+                }
+            )
+            _log_stage(
+                "pipeline_error",
+                request_id,
+                error_type="GeminiTimeoutError",
+                http_status=504,
+                gemini_parse_ms=gemini_ms,
+                total_api_ms=total_ms,
+            )
+            _persist_error_safely(
+                db,
+                request_id=request_id,
+                user_query=cleaned_query,
+                parsed=None,
+                usage=None,
+                model_name=active_cfg.llm.primary_model,
+                latency_ms=max(1, int(round(total_ms))),
+                query_status="timeout",
+                error_message=str(exc),
+                active_cfg=active_cfg,
+                trace_stages=trace_stages,
+                total_latency_ms=total_ms,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail=str(exc),
+            ) from exc
+        except GeminiServiceUnavailableError as exc:
+            gemini_ms = _elapsed_ms(t_parse_start)
+            total_ms = _elapsed_ms(t_api_start)
+            trace_stages.append(
+                {
+                    "stage": "LLM Generation",
+                    "status": "failed",
+                    "duration_ms": gemini_ms,
+                    "metrics": {"error": str(exc)},
+                }
+            )
+            _log_stage(
+                "pipeline_error",
+                request_id,
+                error_type="GeminiServiceUnavailableError",
+                http_status=503,
+                gemini_parse_ms=gemini_ms,
+                total_api_ms=total_ms,
+            )
+            _persist_error_safely(
+                db,
+                request_id=request_id,
+                user_query=cleaned_query,
+                parsed=None,
+                usage=None,
+                model_name=active_cfg.llm.primary_model,
+                latency_ms=max(1, int(round(total_ms))),
+                query_status="unavailable",
+                error_message=str(exc),
+                active_cfg=active_cfg,
+                trace_stages=trace_stages,
+                total_latency_ms=total_ms,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        except GeminiQueryParseError as exc:
+            gemini_ms = _elapsed_ms(t_parse_start)
+            total_ms = _elapsed_ms(t_api_start)
+            trace_stages.append(
+                {
+                    "stage": "LLM Generation",
+                    "status": "failed",
+                    "duration_ms": gemini_ms,
+                    "metrics": {"error": str(exc)},
+                }
+            )
+            _log_stage(
+                "pipeline_error",
+                request_id,
+                error_type="GeminiQueryParseError",
+                http_status=422,
+                gemini_parse_ms=gemini_ms,
+                total_api_ms=total_ms,
+            )
+            _persist_error_safely(
+                db,
+                request_id=request_id,
+                user_query=cleaned_query,
+                parsed=None,
+                usage=None,
+                model_name=active_cfg.llm.primary_model,
+                latency_ms=max(1, int(round(total_ms))),
+                query_status="rejected",
+                error_message=str(exc),
+                active_cfg=active_cfg,
+                trace_stages=trace_stages,
+                total_latency_ms=total_ms,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
 
     gemini_parse_ms = _elapsed_ms(t_parse_start)
     parsed = parse_result.parsed
@@ -691,11 +821,24 @@ def run_financial_query(
             fallback_reason=parse_result.fallback_reason,
             cache_hit=False,
             pipeline_trace_id=trace_id,
+            temporal_parse=temporal_res,
+            sql_filter_applied=None,
+            answer_phrased_by_llm=False,
         )
 
     assert parsed.start_date is not None
     assert parsed.end_date is not None
     assert parsed.aggregation_type is not None
+
+    # Allow multi-year queries when parsed by temporal rules; enforce dataset year scope otherwise
+    retrieval_expected_year = (
+        None
+        if (llm_adapter is None and temporal_res is not None and temporal_res.date_start is not None)
+        else (latest_year or settings.expected_year)
+    )
+    sql_filter_desc = (
+        f"WHERE date BETWEEN '{parsed.start_date.isoformat()}' AND '{parsed.end_date.isoformat()}'"
+    )
 
     t_ret_start = time.perf_counter()
     try:
@@ -704,7 +847,7 @@ def run_financial_query(
             start_date=parsed.start_date,
             end_date=parsed.end_date,
             aggregation_type=parsed.aggregation_type,
-            expected_year=settings.expected_year,
+            expected_year=retrieval_expected_year,
         )
     except RetrievalValidationError as exc:
         retrieval_ms = _elapsed_ms(t_ret_start)
@@ -760,16 +903,34 @@ def run_financial_query(
         duration_ms=python_calculation_ms,
     )
 
+    if llm_adapter is None:
+        final_answer, phrased_by_llm, phrasing_usage = phrase_financial_answer(
+            cleaned_query,
+            calc,
+            settings=settings,
+            policy=llm_policy,
+            enable_llm_phrasing=True,
+        )
+        if phrasing_usage is not None and usage.total_tokens == 0:
+            usage = phrasing_usage
+    else:
+        final_answer = build_deterministic_answer(calc)
+        phrased_by_llm = False
+
     # Record RAG subsystem stages cleanly for pipeline trace monitoring
     if active_cfg.advanced.pipeline_tracing:
-        _run_rag_retrieval_stages(
+        rag_sql_filter = _run_rag_retrieval_stages(
             db,
             cleaned_query=cleaned_query,
             active_cfg=active_cfg,
             settings=settings,
             transformed_queries=transform_res.transformed_queries,
             trace_stages=trace_stages,
+            temporal_parse=temporal_res,
+            today=today,
         )
+        if rag_sql_filter:
+            sql_filter_desc = rag_sql_filter
 
     trace_stages.append(
         {
@@ -781,6 +942,7 @@ def run_financial_query(
                 "fallback_used": parse_result.fallback_used,
                 "input_tokens": usage.input_tokens,
                 "output_tokens": usage.output_tokens,
+                "phrased_by_llm": phrased_by_llm,
             },
         }
     )
@@ -792,6 +954,7 @@ def run_financial_query(
             "metrics": {
                 "sql_rows": calc.record_count,
                 "result": calc.formatted_result,
+                "sql_filter": sql_filter_desc,
             },
         }
     )
@@ -808,7 +971,7 @@ def run_financial_query(
         retrieved_record_count=calc.record_count,
         is_range_complete=calc.is_range_complete,
         result_value=calc.result_value,
-        result_summary=calc.answer_text,
+        result_summary=final_answer,
         query_status="completed",
         active_cfg=active_cfg,
         primary_model=parse_result.primary_model,
@@ -838,7 +1001,7 @@ def run_financial_query(
     response_obj = QueryResponse(
         query_id=query_id,
         status="completed",
-        answer=calc.answer_text,
+        answer=final_answer,
         parsed_query=parsed,
         calculation=CalculationSummary(
             aggregation_type=calc.aggregation_type,
@@ -877,6 +1040,9 @@ def run_financial_query(
         fallback_reason=parse_result.fallback_reason,
         cache_hit=False,
         pipeline_trace_id=trace_id,
+        temporal_parse=temporal_res,
+        sql_filter_applied=sql_filter_desc,
+        answer_phrased_by_llm=phrased_by_llm,
     )
 
     if llm_adapter is None:
