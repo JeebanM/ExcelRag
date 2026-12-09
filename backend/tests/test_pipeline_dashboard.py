@@ -183,7 +183,7 @@ def test_5_to_9_retrieval_k_chunking_embedding_compat_reranking_and_hybrid_weigh
         hyb5 = dict(base_cfg["hybrid"], final_candidate_count=5)
         r5 = client.post(
             "/api/pipeline/test-retrieval",
-            json={"query": "January profit", "retrieval_config": ret5, "hybrid_config": hyb5},
+            json={"query": "daily profit", "retrieval_config": ret5, "hybrid_config": hyb5},
         ).json()
         assert r5["final_count"] == 5
 
@@ -191,7 +191,7 @@ def test_5_to_9_retrieval_k_chunking_embedding_compat_reranking_and_hybrid_weigh
         hyb10 = dict(base_cfg["hybrid"], final_candidate_count=10)
         r10 = client.post(
             "/api/pipeline/test-retrieval",
-            json={"query": "January profit", "retrieval_config": ret10, "hybrid_config": hyb10},
+            json={"query": "daily profit", "retrieval_config": ret10, "hybrid_config": hyb10},
         ).json()
         assert r10["final_count"] == 10
 

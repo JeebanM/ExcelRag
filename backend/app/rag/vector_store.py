@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import time
 from pydantic import BaseModel
 from sqlalchemy import delete, select, update
@@ -158,12 +159,23 @@ def reindex_all_documents(
     )
 
 
-def get_active_chunks(session: Session) -> list[DocumentChunk]:
-    """Load all active indexed chunks from PostgreSQL."""
-    return list(
-        session.scalars(
-            select(DocumentChunk)
-            .where(DocumentChunk.is_active.is_(True))
-            .order_by(DocumentChunk.id.asc())
-        ).all()
-    )
+def get_active_chunks(
+    session: Session,
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    metric: str | None = None,
+    limit: int | None = None,
+) -> list[DocumentChunk]:
+    """Load active indexed chunks from PostgreSQL with optional SQL date/metric pre-filters."""
+    stmt = select(DocumentChunk).where(DocumentChunk.is_active.is_(True))
+    if start_date is not None:
+        stmt = stmt.where(DocumentChunk.record_date >= start_date)
+    if end_date is not None:
+        stmt = stmt.where(DocumentChunk.record_date <= end_date)
+    if metric:
+        stmt = stmt.where(DocumentChunk.metric == metric.strip().lower())
+    stmt = stmt.order_by(DocumentChunk.record_date.asc().nullslast(), DocumentChunk.id.asc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(session.scalars(stmt).all())

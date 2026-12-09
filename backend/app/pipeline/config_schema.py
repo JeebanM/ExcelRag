@@ -28,6 +28,7 @@ RerankFallbackBehavior = Literal["keep_original_order", "raise_error"]
 FusionAlgorithm = Literal["rrf", "weighted"]
 ContextOrdering = Literal["relevance_desc", "chronological", "reverse"]
 TruncationStrategy = Literal["drop_tail", "truncate_chunk"]
+DefaultYearBehavior = Literal["latest_data_year", "clock_year"]
 
 
 class LLMConfig(BaseModel):
@@ -184,6 +185,13 @@ class AdvancedSettingsConfig(BaseModel):
     cache_max_entries: int = Field(default=512, ge=16, le=10000)
 
 
+class TemporalFilteringConfig(BaseModel):
+    enabled: bool = True
+    first_week_days: int = Field(default=7, ge=1, le=14)
+    default_year_behavior: DefaultYearBehavior = "latest_data_year"
+    max_files_cap: int = Field(default=366, ge=1, le=2000)
+
+
 class PipelineConfig(BaseModel):
     """Complete centralized configuration controlling the ExcelRAG pipeline."""
 
@@ -192,6 +200,9 @@ class PipelineConfig(BaseModel):
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
+    temporal_filtering: TemporalFilteringConfig = Field(
+        default_factory=TemporalFilteringConfig
+    )
     reranking: RerankingConfig = Field(default_factory=RerankingConfig)
     hybrid: HybridSearchConfig = Field(default_factory=HybridSearchConfig)
     context: ContextManagementConfig = Field(default_factory=ContextManagementConfig)

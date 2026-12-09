@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import calendar
 from collections import Counter
+from datetime import date
+import logging
 import math
 import re
 import time
@@ -13,9 +16,13 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.database.models import ChunkIndexState, DocumentChunk
+from app.database.repository import get_dataset_year_coverage
 from app.pipeline.config_schema import PipelineConfig
+from app.query_understanding.temporal import TemporalParseResult, parse_temporal_query
 from app.rag.embeddings import compute_similarity, embed_texts
 from app.rag.vector_store import get_active_chunks, reindex_all_documents
+
+logger = logging.getLogger("excelrag.retrieval")
 
 
 class RetrievedChunkCandidate(BaseModel):
@@ -48,6 +55,13 @@ class RagRetrievalOutcome(BaseModel):
     fusion_latency_ms: float
     total_latency_ms: float
     auto_indexed: bool = False
+    date_filter_applied: bool = False
+    date_start: str | None = None
+    date_end: str | None = None
+    sql_filter_applied: str | None = None
+    capped: bool = False
+    max_files_cap: int | None = None
+    parsed_temporal: TemporalParseResult | None = None
     candidates: list[RetrievedChunkCandidate]
 
 
@@ -101,12 +115,12 @@ def _matches_metadata_filters(
     for key, expected in filters.items():
         if expected is None or expected == "":
             continue
-        if key == "start_date" and chunk.record_date:
-            if chunk.record_date.isoformat() < str(expected):
+        if key == "start_date":
+            if chunk.record_date is None or chunk.record_date.isoformat() < str(expected):
                 return False
             continue
-        if key == "end_date" and chunk.record_date:
-            if chunk.record_date.isoformat() > str(expected):
+        if key == "end_date":
+            if chunk.record_date is None or chunk.record_date.isoformat() > str(expected):
                 return False
             continue
         actual = meta.get(key)
@@ -127,6 +141,48 @@ def _normalize_scores(raw_map: dict[int, float]) -> dict[int, float]:
     return {k: (v - lo) / (hi - lo) for k, v in raw_map.items()}
 
 
+def _resolve_sql_date_bounds(
+    temporal: TemporalParseResult | None,
+    metadata_filters: dict[str, Any],
+) -> tuple[date | None, date | None, str | None]:
+    """Combine parsed temporal dates and explicit metadata_filters into SQL bounds."""
+    start_dt = temporal.date_start if temporal else None
+    end_dt = temporal.date_end if temporal else None
+
+    raw_start = metadata_filters.get("start_date")
+    raw_end = metadata_filters.get("end_date")
+    raw_month = str(metadata_filters.get("month") or "").strip()
+
+    if raw_month and re.fullmatch(r"\d{4}-\d{2}", raw_month):
+        y, m = int(raw_month[:4]), int(raw_month[5:7])
+        if 1 <= m <= 12:
+            m_start = date(y, m, 1)
+            m_end = date(y, m, calendar.monthrange(y, m)[1])
+            start_dt = max(start_dt, m_start) if start_dt else m_start
+            end_dt = min(end_dt, m_end) if end_dt else m_end
+
+    if raw_start:
+        try:
+            fs = date.fromisoformat(str(raw_start)[:10])
+            start_dt = max(start_dt, fs) if start_dt else fs
+        except ValueError:
+            pass
+    if raw_end:
+        try:
+            fe = date.fromisoformat(str(raw_end)[:10])
+            end_dt = min(end_dt, fe) if end_dt else fe
+        except ValueError:
+            pass
+
+    if start_dt is not None and end_dt is not None:
+        sql_desc = (
+            f"WHERE is_active = TRUE AND record_date BETWEEN "
+            f"'{start_dt.isoformat()}' AND '{end_dt.isoformat()}'"
+        )
+        return start_dt, end_dt, sql_desc
+    return start_dt, end_dt, None
+
+
 def retrieve_rag_candidates(
     session: Session,
     query: str,
@@ -134,23 +190,67 @@ def retrieve_rag_candidates(
     *,
     settings: Settings | None = None,
     query_variants: list[str] | None = None,
+    temporal_parse: TemporalParseResult | None = None,
+    today: date | None = None,
 ) -> RagRetrievalOutcome:
-    """Execute configurable Dense, Sparse BM25, Hybrid, Metadata, or MMR retrieval."""
+    """Execute SQL metadata pre-filtered + Dense/Sparse/Hybrid/MMR retrieval."""
     t_total_start = time.perf_counter()
     auto_indexed = False
 
     state = session.get(ChunkIndexState, 1)
-    chunks = get_active_chunks(session)
-    if (state is None or state.total_chunks == 0) and not chunks:
-        # Lazily build initial chunk index if daily_profits exist
-        reindex_res = reindex_all_documents(session, config, settings=settings)
-        if reindex_res.total_chunks > 0:
-            auto_indexed = True
-            chunks = get_active_chunks(session)
+    if state is None or state.total_chunks == 0:
+        existing_any = get_active_chunks(session, limit=1)
+        if not existing_any:
+            reindex_res = reindex_all_documents(session, config, settings=settings)
+            if reindex_res.total_chunks > 0:
+                auto_indexed = True
 
-    # Apply metadata filtering first if requested
+    temporal_cfg = config.temporal_filtering
+    resolved_temporal = temporal_parse
+    if resolved_temporal is None and temporal_cfg.enabled:
+        latest_year, available_years = get_dataset_year_coverage(session)
+        clock_today = today or date.today()
+        resolved_temporal = parse_temporal_query(
+            query,
+            today=clock_today,
+            latest_data_year=latest_year,
+            available_years=available_years,
+            default_year_behavior=temporal_cfg.default_year_behavior,
+            first_week_days=temporal_cfg.first_week_days,
+            use_llm_fallback=False,
+            settings=settings,
+        )
+
+    sql_start, sql_end, sql_filter_desc = _resolve_sql_date_bounds(
+        resolved_temporal if temporal_cfg.enabled else None,
+        config.retrieval.metadata_filters,
+    )
+    date_filter_applied = sql_start is not None and sql_end is not None
+
+    max_cap = temporal_cfg.max_files_cap if date_filter_applied else None
+    query_limit = (max_cap + 1) if max_cap is not None else None
+
+    # Hard SQL WHERE record_date BETWEEN start AND end BEFORE vector/keyword search
+    sql_chunks = get_active_chunks(
+        session,
+        start_date=sql_start,
+        end_date=sql_end,
+        limit=query_limit,
+    )
+
+    capped = False
+    if max_cap is not None and len(sql_chunks) > max_cap:
+        logger.warning(
+            "Temporal retrieval for %s..%s exceeded max_files_cap=%d; truncating results.",
+            sql_start.isoformat() if sql_start else None,
+            sql_end.isoformat() if sql_end else None,
+            max_cap,
+        )
+        sql_chunks = sql_chunks[:max_cap]
+        capped = True
+
     filtered_chunks = [
-        c for c in chunks if _matches_metadata_filters(c, config.retrieval.metadata_filters)
+        c for c in sql_chunks if _matches_metadata_filters(c, config.retrieval.metadata_filters)
     ]
 
     if not filtered_chunks:
@@ -167,6 +267,13 @@ def retrieve_rag_candidates(
             fusion_latency_ms=0.0,
             total_latency_ms=round((time.perf_counter() - t_total_start) * 1000.0, 3),
             auto_indexed=auto_indexed,
+            date_filter_applied=date_filter_applied,
+            date_start=sql_start.isoformat() if sql_start else None,
+            date_end=sql_end.isoformat() if sql_end else None,
+            sql_filter_applied=sql_filter_desc,
+            capped=capped,
+            max_files_cap=max_cap,
+            parsed_temporal=resolved_temporal,
             candidates=[],
         )
 
@@ -186,7 +293,6 @@ def retrieve_rag_candidates(
     dense_ms = 0.0
     if run_dense:
         t_d0 = time.perf_counter()
-        # Only score chunks matching active index dimensions cleanly
         q_emb_res = embed_texts(queries, config.embedding, settings=settings)
         for q_vec in q_emb_res.vectors:
             for c in filtered_chunks:
@@ -210,23 +316,28 @@ def retrieve_rag_candidates(
         sparse_ms = round((time.perf_counter() - t_s0) * 1000.0, 3)
 
     t_f0 = time.perf_counter()
-    dense_limit = (
-        config.hybrid.dense_candidate_count
-        if use_hybrid
-        else config.retrieval.dense_k
-    )
-    sparse_limit = (
-        config.hybrid.sparse_candidate_count
-        if use_hybrid
-        else config.retrieval.sparse_k
-    )
+    if date_filter_applied:
+        # Bypass top-k limits when a non-empty date range is active
+        dense_limit = len(filtered_chunks)
+        sparse_limit = len(filtered_chunks)
+    else:
+        dense_limit = (
+            config.hybrid.dense_candidate_count
+            if use_hybrid
+            else config.retrieval.dense_k
+        )
+        sparse_limit = (
+            config.hybrid.sparse_candidate_count
+            if use_hybrid
+            else config.retrieval.sparse_k
+        )
 
     dense_ranked = sorted(
         dense_raw.items(), key=lambda kv: kv[1], reverse=True
-    )[: max(dense_limit, config.retrieval.candidate_count)]
+    )[: (dense_limit if date_filter_applied else max(dense_limit, config.retrieval.candidate_count))]
     sparse_ranked = sorted(
         sparse_raw.items(), key=lambda kv: kv[1], reverse=True
-    )[: max(sparse_limit, config.retrieval.candidate_count)]
+    )[: (sparse_limit if date_filter_applied else max(sparse_limit, config.retrieval.candidate_count))]
 
     combined_scores: dict[int, float] = {}
     fusion_used: str | None = None
@@ -250,7 +361,6 @@ def retrieve_rag_candidates(
                     w_s / (rrf_k + rank_idx)
                 )
         else:
-            # weighted normalized score fusion
             norm_d = _normalize_scores(dict(dense_ranked))
             norm_s = _normalize_scores(dict(sparse_ranked))
             total_w = max(1e-9, config.hybrid.dense_weight + config.hybrid.sparse_weight)
@@ -262,55 +372,64 @@ def retrieve_rag_candidates(
                     w_s * norm_s.get(cid, 0.0)
                 )
 
-    # Apply min_similarity threshold (against dense score when dense is active and threshold > 0)
-    if config.retrieval.min_similarity > 0.0:
-        combined_scores = {
-            cid: sc
-            for cid, sc in combined_scores.items()
-            if (
-                dense_raw.get(cid, 0.0) >= config.retrieval.min_similarity
-                if run_dense
-                else sc >= config.retrieval.min_similarity
-            )
-        }
-
-    ordered_ids = [
-        cid for cid, _ in sorted(combined_scores.items(), key=lambda kv: kv[1], reverse=True)
-    ]
-
-    # Optional Maximal Marginal Relevance (MMR) diversification
-    final_k = min(
-        config.retrieval.final_k,
-        config.hybrid.final_candidate_count if use_hybrid else config.retrieval.final_k,
-    )
-    if strategy == "mmr" and len(ordered_ids) > 1:
-        lam = config.retrieval.mmr_lambda
-        pool = ordered_ids[: max(config.retrieval.candidate_count, final_k * 2)]
-        selected: list[int] = []
-        remaining = list(pool)
-        norm_rel = _normalize_scores({cid: combined_scores[cid] for cid in pool})
-        while remaining and len(selected) < final_k:
-            if not selected:
-                best = max(remaining, key=lambda c: norm_rel.get(c, 0.0))
-            else:
-                def _mmr_val(cid: int) -> float:
-                    cand_vec = chunk_by_id[cid].embedding_json
-                    max_sim = max(
-                        compute_similarity(
-                            cand_vec,
-                            chunk_by_id[sel].embedding_json,
-                            metric=config.retrieval.similarity_metric,
-                        )
-                        for sel in selected
-                    )
-                    return lam * norm_rel.get(cid, 0.0) - (1.0 - lam) * max_sim
-
-                best = max(remaining, key=_mmr_val)
-            selected.append(best)
-            remaining.remove(best)
-        final_ids = selected
-    else:
+    # Ensure every SQL-matched in-range chunk is preserved when a date filter is active
+    if date_filter_applied:
+        for chunk in filtered_chunks:
+            combined_scores.setdefault(chunk.id, 1.0)
+        ordered_ids = [c.id for c in filtered_chunks]
+        final_k = len(ordered_ids)
         final_ids = ordered_ids[:final_k]
+    else:
+        if config.retrieval.min_similarity > 0.0:
+            combined_scores = {
+                cid: sc
+                for cid, sc in combined_scores.items()
+                if (
+                    dense_raw.get(cid, 0.0) >= config.retrieval.min_similarity
+                    if run_dense
+                    else sc >= config.retrieval.min_similarity
+                )
+            }
+
+        ordered_ids = [
+            cid
+            for cid, _ in sorted(
+                combined_scores.items(), key=lambda kv: kv[1], reverse=True
+            )
+        ]
+
+        final_k = min(
+            config.retrieval.final_k,
+            config.hybrid.final_candidate_count if use_hybrid else config.retrieval.final_k,
+        )
+        if strategy == "mmr" and len(ordered_ids) > 1:
+            lam = config.retrieval.mmr_lambda
+            pool = ordered_ids[: max(config.retrieval.candidate_count, final_k * 2)]
+            selected: list[int] = []
+            remaining = list(pool)
+            norm_rel = _normalize_scores({cid: combined_scores[cid] for cid in pool})
+            while remaining and len(selected) < final_k:
+                if not selected:
+                    best = max(remaining, key=lambda c: norm_rel.get(c, 0.0))
+                else:
+                    def _mmr_val(cid: int) -> float:
+                        cand_vec = chunk_by_id[cid].embedding_json
+                        max_sim = max(
+                            compute_similarity(
+                                cand_vec,
+                                chunk_by_id[sel].embedding_json,
+                                metric=config.retrieval.similarity_metric,
+                            )
+                            for sel in selected
+                        )
+                        return lam * norm_rel.get(cid, 0.0) - (1.0 - lam) * max_sim
+
+                    best = max(remaining, key=_mmr_val)
+                selected.append(best)
+                remaining.remove(best)
+            final_ids = selected
+        else:
+            final_ids = ordered_ids[:final_k]
 
     fusion_ms = round((time.perf_counter() - t_f0) * 1000.0, 3)
 
@@ -352,5 +471,12 @@ def retrieve_rag_candidates(
         fusion_latency_ms=fusion_ms,
         total_latency_ms=total_ms,
         auto_indexed=auto_indexed,
+        date_filter_applied=date_filter_applied,
+        date_start=sql_start.isoformat() if sql_start else None,
+        date_end=sql_end.isoformat() if sql_end else None,
+        sql_filter_applied=sql_filter_desc,
+        capped=capped,
+        max_files_cap=max_cap,
+        parsed_temporal=resolved_temporal,
         candidates=candidates,
     )
