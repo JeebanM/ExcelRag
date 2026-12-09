@@ -76,6 +76,7 @@ def retrieve_records_by_date_range(
             DailyProfit.source_type,
             DailyProfit.last_synced_at,
         )
+        .where(DailyProfit.is_active.is_(True))
         .where(DailyProfit.date >= start_date)
         .where(DailyProfit.date <= end_date)
         .order_by(DailyProfit.date.asc())

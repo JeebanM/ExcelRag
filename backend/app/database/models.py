@@ -175,6 +175,9 @@ class DocumentChunk(Base):
     row_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     record_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     metric: Mapped[str] = mapped_column(String(64), nullable=False, default="profit")
+    file_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    drive_revision_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    column_names_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
@@ -194,6 +197,7 @@ class DocumentChunk(Base):
         Index("ix_document_chunks_active_version", "is_active", "index_version"),
         Index("ix_document_chunks_record_date", "record_date"),
         Index("ix_document_chunks_active_record_date", "is_active", "record_date"),
+        Index("ix_document_chunks_source_active", "source_file_id", "is_active"),
     )
 
 

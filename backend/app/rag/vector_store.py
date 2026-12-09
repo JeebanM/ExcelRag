@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from datetime import date
 import time
+from typing import Sequence
 from pydantic import BaseModel
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -31,9 +32,13 @@ class ReindexResult(BaseModel):
 
 
 def load_source_rows_from_db(session: Session) -> list[ChunkSourceRow]:
-    """Load normalized DailyProfit records chronologically for RAG chunking."""
+    """Load active normalized DailyProfit records chronologically for RAG chunking."""
     rows = list(
-        session.scalars(select(DailyProfit).order_by(DailyProfit.date.asc())).all()
+        session.scalars(
+            select(DailyProfit)
+            .where(DailyProfit.is_active.is_(True))
+            .order_by(DailyProfit.date.asc())
+        ).all()
     )
     return [
         ChunkSourceRow(
@@ -44,6 +49,8 @@ def load_source_rows_from_db(session: Session) -> list[ChunkSourceRow]:
             source_type=r.source_type,
             sheet_name="Sheet1",
             row_number=2,
+            file_checksum=r.md5_checksum or r.sha256_checksum,
+            drive_revision_id=r.drive_revision_id,
         )
         for r in rows
     ]
@@ -94,6 +101,9 @@ def reindex_all_documents(
                 row_number=chunk.row_number,
                 record_date=chunk.record_date,
                 metric=str(chunk.metadata.get("metric") or "profit").strip().lower(),
+                file_checksum=chunk.file_checksum,
+                drive_revision_id=chunk.drive_revision_id,
+                column_names_json=chunk.column_names or None,
                 content=chunk.content,
                 token_count=chunk.token_count,
                 metadata_json=chunk.metadata,
@@ -179,3 +189,149 @@ def get_active_chunks(
     if limit is not None:
         stmt = stmt.limit(limit)
     return list(session.scalars(stmt).all())
+
+
+def has_indexed_chunks_for_file(
+    session: Session,
+    source_file_id: str,
+    *,
+    file_checksum: str | None = None,
+) -> bool:
+    """Return True if active chunks already exist for source_file_id (and matching checksum if supplied)."""
+    stmt = (
+        select(DocumentChunk.id)
+        .where(DocumentChunk.source_file_id == source_file_id)
+        .where(DocumentChunk.is_active.is_(True))
+    )
+    if file_checksum:
+        stmt = stmt.where(DocumentChunk.file_checksum == file_checksum)
+    return session.scalar(stmt.limit(1)) is not None
+
+
+def upsert_chunks_for_files(
+    session: Session,
+    *,
+    changed_rows_by_file: dict[str, Sequence[ChunkSourceRow]],
+    deleted_source_file_ids: Sequence[str] = (),
+    renamed_files: dict[str, str] | None = None,
+    config: PipelineConfig,
+    settings: Settings | None = None,
+) -> dict[str, int]:
+    """Incrementally re-index only changed files and deactivate deleted files' chunks."""
+    cfg = settings or get_settings()
+    state = session.get(ChunkIndexState, 1)
+    index_version = state.active_index_version if state and state.active_index_version > 0 else 1
+
+    # Skip incremental embedding when google_gemini index isn't active yet unless index already uses it
+    target_emb_cfg = config.embedding
+    if state is not None and state.embedding_provider != config.embedding.provider:
+        # Match active vector dimensions/model so incremental chunks stay compatible with existing index
+        target_emb_cfg = config.embedding.model_copy(
+            update={
+                "provider": state.embedding_provider,
+                "model": state.embedding_model,
+                "dimensions": state.embedding_dimensions,
+            }
+        )
+
+    deactivated_ids = list(set(changed_rows_by_file.keys()) | set(deleted_source_file_ids))
+    if deactivated_ids:
+        session.execute(
+            update(DocumentChunk)
+            .where(DocumentChunk.source_file_id.in_(deactivated_ids))
+            .where(DocumentChunk.is_active.is_(True))
+            .values(is_active=False)
+        )
+
+    renamed_count = 0
+    if renamed_files:
+        for fid, new_name in renamed_files.items():
+            if fid in deactivated_ids:
+                continue
+            res = session.execute(
+                update(DocumentChunk)
+                .where(DocumentChunk.source_file_id == fid)
+                .where(DocumentChunk.is_active.is_(True))
+                .values(file_name=new_name)
+            )
+            renamed_count += int(getattr(res, "rowcount", 0) or 0)
+
+    all_new_chunks: list[DocumentChunk] = []
+    files_reindexed = 0
+    for source_file_id, file_rows in changed_rows_by_file.items():
+        if not file_rows:
+            continue
+        chunks = chunk_excel_rows(list(file_rows), config.chunking)
+        if not chunks:
+            continue
+        embed_res = embed_texts(
+            [c.content for c in chunks],
+            target_emb_cfg,
+            settings=cfg,
+        )
+        if len(embed_res.vectors) != len(chunks):
+            raise RuntimeError(
+                f"Embedding count mismatch for {source_file_id}; aborting chunk update."
+            )
+        files_reindexed += 1
+        for seq, (chunk, vec) in enumerate(zip(chunks, embed_res.vectors)):
+            all_new_chunks.append(
+                DocumentChunk(
+                    chunk_id=f"inc_v{index_version}_{int(time.time() * 1000)}_{files_reindexed}_{seq}_{chunk.chunk_id}",
+                    source_file_id=chunk.source_file_id,
+                    file_name=chunk.file_name,
+                    sheet_name=chunk.sheet_name,
+                    row_number=chunk.row_number,
+                    record_date=chunk.record_date,
+                    metric=str(chunk.metadata.get("metric") or "profit").strip().lower(),
+                    file_checksum=chunk.file_checksum,
+                    drive_revision_id=chunk.drive_revision_id,
+                    column_names_json=chunk.column_names or None,
+                    content=chunk.content,
+                    token_count=chunk.token_count,
+                    metadata_json=chunk.metadata,
+                    embedding_json=vec,
+                    embedding_model=target_emb_cfg.model,
+                    embedding_dimensions=embed_res.dimensions,
+                    chunk_strategy=config.chunking.strategy,
+                    chunk_size=config.chunking.chunk_size,
+                    chunk_overlap=config.chunking.chunk_overlap,
+                    index_version=index_version,
+                    is_active=True,
+                )
+            )
+
+    if all_new_chunks:
+        session.add_all(all_new_chunks)
+    session.flush()
+
+    active_total = int(
+        session.scalar(
+            select(func.count(DocumentChunk.id)).where(DocumentChunk.is_active.is_(True))
+        )
+        or 0
+    )
+    if state is None:
+        state = ChunkIndexState(
+            id=1,
+            active_index_version=index_version,
+            embedding_provider=target_emb_cfg.provider,
+            embedding_model=target_emb_cfg.model,
+            embedding_dimensions=target_emb_cfg.dimensions,
+            chunk_strategy=config.chunking.strategy,
+            chunk_size=config.chunking.chunk_size,
+            chunk_overlap=config.chunking.chunk_overlap,
+            total_chunks=active_total,
+        )
+        session.add(state)
+    else:
+        state.total_chunks = active_total
+    session.flush()
+
+    return {
+        "files_reindexed": files_reindexed,
+        "chunks_added": len(all_new_chunks),
+        "files_deactivated": len(deactivated_ids),
+        "chunks_renamed": renamed_count,
+        "total_active_chunks": active_total,
+    }

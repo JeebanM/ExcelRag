@@ -26,6 +26,10 @@ def init_db() -> None:
                 "ALTER TABLE daily_profits ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
                 "ALTER TABLE sync_runs ADD COLUMN IF NOT EXISTS sync_mode VARCHAR(32) NOT NULL DEFAULT 'full_listing'",
                 "ALTER TABLE sync_runs ADD COLUMN IF NOT EXISTS changes_page_token VARCHAR(255)",
+                "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS file_checksum VARCHAR(64)",
+                "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS drive_revision_id VARCHAR(128)",
+                "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS column_names_json JSON",
+                "CREATE INDEX IF NOT EXISTS ix_document_chunks_source_active ON document_chunks (source_file_id, is_active)",
             )
             for sql in statements:
                 conn.execute(text(sql))

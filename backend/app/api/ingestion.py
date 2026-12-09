@@ -101,6 +101,19 @@ class DriveFileRegistryItem(BaseModel):
     last_synced_at: datetime
 
 
+class FileIngestionLogItem(BaseModel):
+    id: int
+    sync_run_id: int | None = None
+    drive_file_id: str
+    file_name: str
+    action: str
+    status: str
+    checksum_md5: str | None = None
+    drive_revision_id: str | None = None
+    detail: str | None = None
+    created_at: datetime
+
+
 class DriveFilesListResponse(BaseModel):
     total_registered: int
     indexed_count: int
@@ -401,13 +414,62 @@ def list_registered_drive_files(
     )
 
 
+@router.get("/api/ingestion/logs", response_model=list[FileIngestionLogItem])
+def get_file_ingestion_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    action: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+) -> list[FileIngestionLogItem]:
+    """Return per-file ingestion, verification, rename, delete, and failure audit logs."""
+    stmt = select(FileIngestionLog)
+    if action:
+        stmt = stmt.where(FileIngestionLog.action == action.strip())
+    if status_filter:
+        stmt = stmt.where(FileIngestionLog.status == status_filter.strip())
+    rows = list(
+        db.scalars(stmt.order_by(FileIngestionLog.id.desc()).limit(limit)).all()
+    )
+    return [
+        FileIngestionLogItem(
+            id=r.id,
+            sync_run_id=r.sync_run_id,
+            drive_file_id=r.drive_file_id,
+            file_name=r.file_name,
+            action=r.action,
+            status=r.status,
+            checksum_md5=r.checksum_md5,
+            drive_revision_id=r.drive_revision_id,
+            detail=r.detail,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
 @router.post("/api/drive/sync", response_model=SyncResponse)
 def trigger_drive_sync(
+    force_full: bool = Query(default=False),
     client: DriveClientProtocol = Depends(get_drive_client),
 ) -> SyncResponse:
-    """Synchronize Excel files from Google Drive into PostgreSQL."""
+    """Synchronize Excel files from Google Drive into PostgreSQL (Changes API + full fallback)."""
     try:
-        return sync_google_drive(drive_client=client)
+        return sync_google_drive(drive_client=client, force_full_sync=force_full)
+    except DriveConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except DrivePermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except DriveAPIError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.post("/api/drive/retry-failed", response_model=SyncResponse)
+def retry_failed_drive_files(
+    client: DriveClientProtocol = Depends(get_drive_client),
+) -> SyncResponse:
+    """Re-run Drive folder sync to recover previously failed files without reprocessing unchanged ones."""
+    try:
+        return sync_google_drive(drive_client=client, force_full_sync=True)
     except DriveConfigurationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except DrivePermissionError as exc:

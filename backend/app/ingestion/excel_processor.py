@@ -7,7 +7,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from pathlib import Path
-from typing import Iterable, Sequence
+import re
+from typing import Any, Iterable, Sequence
 
 import pandas as pd
 from pydantic import BaseModel
@@ -56,6 +57,30 @@ class ExtractedDailyRecord:
     profit: Decimal
     file_name: str
     source_id: str
+
+
+@dataclass(frozen=True)
+class ExtractedSheetRow:
+    """Structured row extracted from any sheet of an Excel workbook."""
+
+    sheet_name: str
+    row_number: int
+    column_names: tuple[str, ...]
+    record_date: date | None
+    metric: str
+    profit: Decimal | None
+    values_by_column: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ExtractedWorkbook:
+    """Full workbook extraction preserving sheet, row, column, date, and metric metadata."""
+
+    file_name: str
+    source_id: str
+    sheet_names: tuple[str, ...]
+    primary_record: ExtractedDailyRecord
+    rows: list[ExtractedSheetRow]
 
 
 @dataclass(frozen=True)
@@ -211,6 +236,147 @@ def _parse_excel_profit(raw_value: object) -> Decimal:
     return dec.quantize(Decimal("0.01"))
 
 
+def _json_safe_cell(val: object) -> Any:
+    if val is None or pd.isna(val):
+        return None
+    if isinstance(val, (pd.Timestamp, datetime)):
+        return val.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    if isinstance(val, Decimal):
+        return float(val)
+    if isinstance(val, (int, float, bool, str)):
+        return val
+    return str(val)
+
+
+def _extract_date_from_filename(file_name: str) -> date | None:
+    m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", file_name or "")
+    if not m:
+        return None
+    try:
+        return date.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+
+
+def extract_workbook_contents(
+    content: bytes,
+    file_name: str,
+    source_id: str | None = None,
+    mime_type: str | None = None,
+    expected_year: int | None = 2026,
+    strict_single_record: bool = True,
+    allowed_years: Sequence[int] | None = None,
+) -> ExtractedWorkbook:
+    """Validate Excel file and extract primary record plus all sheets/rows/columns."""
+    if not content:
+        raise ExcelValidationError(f"Excel file '{file_name}' is empty (0 bytes).")
+
+    ext, engine = validate_extension_and_mime(file_name=file_name, mime_type=mime_type)
+    resolved_source = source_id or file_name
+
+    try:
+        excel_file = pd.ExcelFile(BytesIO(content), engine=engine)
+        sheet_names = list(excel_file.sheet_names)
+        sheets_df: dict[str, pd.DataFrame] = {
+            sh: excel_file.parse(sheet_name=sh).dropna(how="all")
+            for sh in sheet_names
+        }
+    except Exception as exc:
+        raise ExcelValidationError(
+            f"File '{file_name}' could not be parsed as '{ext}' using {engine}: {exc}"
+        ) from exc
+
+    non_empty_sheets = [(sh, df) for sh, df in sheets_df.items() if not df.empty]
+    if not non_empty_sheets:
+        raise ExcelValidationError(f"Excel file '{file_name}' contains no data rows.")
+
+    primary_sheet_name, primary_df = non_empty_sheets[0]
+    if strict_single_record and len(primary_df) != 1:
+        raise ExcelValidationError(
+            f"Excel file '{file_name}' must contain exactly 1 daily record, found {len(primary_df)} rows."
+        )
+
+    date_col = _resolve_column(primary_df.columns, DATE_COLUMN_ALIASES, "Date")
+    profit_col = _resolve_column(primary_df.columns, PROFIT_COLUMN_ALIASES, "Profit")
+
+    first_row = primary_df.iloc[0]
+    parsed_date = _parse_excel_date(
+        first_row[date_col], expected_year=expected_year, allowed_years=allowed_years
+    )
+    parsed_profit = _parse_excel_profit(first_row[profit_col])
+    primary_record = ExtractedDailyRecord(
+        record_date=parsed_date,
+        profit=parsed_profit,
+        file_name=file_name,
+        source_id=resolved_source,
+    )
+
+    fallback_file_date = _extract_date_from_filename(file_name) or parsed_date
+    extracted_rows: list[ExtractedSheetRow] = []
+
+    for sheet_name, df in non_empty_sheets:
+        col_names = tuple(str(c) for c in df.columns)
+        try:
+            sh_date_col = _resolve_column(df.columns, DATE_COLUMN_ALIASES, "Date")
+        except ExcelValidationError:
+            sh_date_col = None
+        try:
+            sh_profit_col = _resolve_column(df.columns, PROFIT_COLUMN_ALIASES, "Profit")
+        except ExcelValidationError:
+            sh_profit_col = None
+
+        metric_label = (
+            str(sh_profit_col).strip().lower().replace(" ", "_")
+            if sh_profit_col is not None
+            else "profit"
+        )
+        if metric_label in {"daily_profit", "profit_inr"}:
+            metric_label = "profit"
+
+        for row_offset, (_, row_series) in enumerate(df.iterrows()):
+            excel_row_num = row_offset + 2
+            row_date = fallback_file_date
+            if sh_date_col is not None:
+                try:
+                    row_date = _parse_excel_date(
+                        row_series[sh_date_col],
+                        expected_year=expected_year,
+                        allowed_years=allowed_years,
+                    )
+                except ExcelValidationError:
+                    if sheet_name == primary_sheet_name and row_offset == 0:
+                        raise
+            row_profit: Decimal | None = None
+            if sh_profit_col is not None:
+                try:
+                    row_profit = _parse_excel_profit(row_series[sh_profit_col])
+                except ExcelValidationError:
+                    if sheet_name == primary_sheet_name and row_offset == 0:
+                        raise
+            values = {str(col): _json_safe_cell(row_series[col]) for col in df.columns}
+            extracted_rows.append(
+                ExtractedSheetRow(
+                    sheet_name=sheet_name,
+                    row_number=excel_row_num,
+                    column_names=col_names,
+                    record_date=row_date,
+                    metric=metric_label,
+                    profit=row_profit,
+                    values_by_column=values,
+                )
+            )
+
+    return ExtractedWorkbook(
+        file_name=file_name,
+        source_id=resolved_source,
+        sheet_names=tuple(sheet_names),
+        primary_record=primary_record,
+        rows=extracted_rows,
+    )
+
+
 def parse_excel_bytes(
     content: bytes,
     file_name: str,
@@ -221,42 +387,15 @@ def parse_excel_bytes(
     allowed_years: Sequence[int] | None = None,
 ) -> ExtractedDailyRecord:
     """Validate extension, MIME, and content bytes, and extract one daily profit record."""
-    if not content:
-        raise ExcelValidationError(f"Excel file '{file_name}' is empty (0 bytes).")
-
-    ext, engine = validate_extension_and_mime(file_name=file_name, mime_type=mime_type)
-
-    try:
-        df = pd.read_excel(BytesIO(content), engine=engine)
-    except Exception as exc:
-        raise ExcelValidationError(
-            f"File '{file_name}' could not be parsed as '{ext}' using {engine}: {exc}"
-        ) from exc
-
-    df = df.dropna(how="all")
-    if df.empty:
-        raise ExcelValidationError(f"Excel file '{file_name}' contains no data rows.")
-
-    if strict_single_record and len(df) != 1:
-        raise ExcelValidationError(
-            f"Excel file '{file_name}' must contain exactly 1 daily record, found {len(df)} rows."
-        )
-
-    date_col = _resolve_column(df.columns, DATE_COLUMN_ALIASES, "Date")
-    profit_col = _resolve_column(df.columns, PROFIT_COLUMN_ALIASES, "Profit")
-
-    row = df.iloc[0]
-    parsed_date = _parse_excel_date(
-        row[date_col], expected_year=expected_year, allowed_years=allowed_years
-    )
-    parsed_profit = _parse_excel_profit(row[profit_col])
-
-    return ExtractedDailyRecord(
-        record_date=parsed_date,
-        profit=parsed_profit,
+    return extract_workbook_contents(
+        content=content,
         file_name=file_name,
-        source_id=source_id or file_name,
-    )
+        source_id=source_id,
+        mime_type=mime_type,
+        expected_year=expected_year,
+        strict_single_record=strict_single_record,
+        allowed_years=allowed_years,
+    ).primary_record
 
 
 def parse_excel_file(

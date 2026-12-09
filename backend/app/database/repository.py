@@ -13,12 +13,14 @@ from app.ingestion.excel_processor import DatasetCompleteness, compute_year_comp
 
 
 def get_dataset_year_coverage(session: Session) -> tuple[int | None, list[int]]:
-    """Return (latest_year, sorted_available_years) from indexed data without hardcoding."""
+    """Return (latest_year, sorted_available_years) from active indexed data without hardcoding."""
     years = sorted(
         {
             int(y)
             for y in session.scalars(
-                select(extract("year", DailyProfit.date)).distinct()
+                select(extract("year", DailyProfit.date))
+                .where(DailyProfit.is_active.is_(True))
+                .distinct()
             ).all()
             if y is not None
         }
@@ -43,8 +45,12 @@ def get_dataset_year_coverage(session: Session) -> tuple[int | None, list[int]]:
 def get_dataset_completeness(
     session: Session, expected_year: int = 2026
 ) -> DatasetCompleteness:
-    """Compute standardized 2026 completeness status from indexed daily_profits dates."""
-    stmt = select(DailyProfit.date).order_by(DailyProfit.date.asc())
+    """Compute standardized completeness status from active indexed daily_profits dates."""
+    stmt = (
+        select(DailyProfit.date)
+        .where(DailyProfit.is_active.is_(True))
+        .order_by(DailyProfit.date.asc())
+    )
     present_dates = list(session.scalars(stmt).all())
     return compute_year_completeness(present_dates, expected_year=expected_year)
 
@@ -56,9 +62,9 @@ def list_daily_profits(
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[DailyProfit], int]:
-    """Return paginated indexed daily_profits ordered chronologically."""
-    stmt = select(DailyProfit)
-    count_stmt = select(func.count(DailyProfit.id))
+    """Return paginated active indexed daily_profits ordered chronologically."""
+    stmt = select(DailyProfit).where(DailyProfit.is_active.is_(True))
+    count_stmt = select(func.count(DailyProfit.id)).where(DailyProfit.is_active.is_(True))
 
     if start_date is not None:
         stmt = stmt.where(DailyProfit.date >= start_date)

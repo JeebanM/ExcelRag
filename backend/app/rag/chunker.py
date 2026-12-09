@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 import hashlib
 import re
 from typing import Any, Sequence
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.pipeline.config_schema import ChunkingConfig, TokenizerType
 
@@ -25,6 +25,10 @@ class ChunkSourceRow:
     sheet_name: str = "Sheet1"
     row_number: int = 2
     metric: str = "profit"
+    column_names: tuple[str, ...] = ("Date", "Profit")
+    file_checksum: str | None = None
+    drive_revision_id: str | None = None
+    extra_values: dict[str, Any] | None = None
 
 
 class GeneratedChunk(BaseModel):
@@ -36,6 +40,9 @@ class GeneratedChunk(BaseModel):
     sheet_name: str
     row_number: int
     record_date: date | None = None
+    column_names: list[str] = Field(default_factory=list)
+    file_checksum: str | None = None
+    drive_revision_id: str | None = None
     content: str
     token_count: int
     metadata: dict[str, Any]
@@ -71,8 +78,9 @@ def _format_row_text(row: ChunkSourceRow, cfg: ChunkingConfig) -> str:
     )
 
     if cfg.preserve_table_structure:
+        col_headers = " | ".join(row.column_names) if row.column_names else "Date | Profit (Rs.)"
         if cfg.preserve_headers and cfg.include_column_names:
-            parts.append("| Date | Month | Profit (Rs.) |")
+            parts.append(f"| Date | Month | Profit (Rs.) | Columns: {col_headers} |")
             parts.append("|---|---|---|")
         if cfg.include_column_names:
             parts.append(f"| {date_iso} | {month_label} | Rs. {profit_str} |")
@@ -83,6 +91,15 @@ def _format_row_text(row: ChunkSourceRow, cfg: ChunkingConfig) -> str:
             parts.append(f"Date: {date_iso}, Month: {month_label}, Profit: Rs. {profit_str}")
         else:
             parts.append(f"{date_iso} {month_label} Rs. {profit_str}")
+
+    if row.extra_values:
+        extra_bits = [
+            f"{k}={v}"
+            for k, v in row.extra_values.items()
+            if v is not None and str(k).strip().lower() not in {"date", "profit", "daily_profit"}
+        ]
+        if extra_bits:
+            parts.append("Fields: " + ", ".join(extra_bits))
 
     return "\n".join(parts)
 
@@ -230,9 +247,12 @@ def chunk_excel_rows(
                     "source_file_id": row.source_file_id,
                     "sheet_name": row.sheet_name,
                     "row_number": row.row_number,
+                    "columns": list(row.column_names),
                     "record_date": row.record_date.isoformat(),
                     "metric": row.metric,
                     "profit": row.profit,
+                    "file_checksum": row.file_checksum,
+                    "drive_revision_id": row.drive_revision_id,
                     "month": row.record_date.strftime("%Y-%m"),
                     "source_type": row.source_type,
                 }
@@ -244,6 +264,9 @@ def chunk_excel_rows(
                         sheet_name=row.sheet_name,
                         row_number=row.row_number,
                         record_date=row.record_date,
+                        column_names=list(row.column_names),
+                        file_checksum=row.file_checksum,
+                        drive_revision_id=row.drive_revision_id,
                         content=piece,
                         token_count=count_tokens(piece, config.tokenizer),
                         metadata=meta,
@@ -330,6 +353,9 @@ def chunk_excel_rows(
                 sheet_name=anchor.sheet_name,
                 row_number=seq + 1,
                 record_date=matched_date or anchor.record_date,
+                column_names=list(anchor.column_names),
+                file_checksum=anchor.file_checksum,
+                drive_revision_id=anchor.drive_revision_id,
                 content=piece,
                 token_count=count_tokens(piece, config.tokenizer),
                 metadata={
@@ -337,8 +363,11 @@ def chunk_excel_rows(
                     "chunk_index": seq,
                     "file_name": anchor.file_name,
                     "sheet_name": anchor.sheet_name,
+                    "columns": list(anchor.column_names),
                     "record_date": (matched_date or anchor.record_date).isoformat(),
                     "metric": anchor.metric,
+                    "file_checksum": anchor.file_checksum,
+                    "drive_revision_id": anchor.drive_revision_id,
                     "month": (matched_date or anchor.record_date).strftime("%Y-%m"),
                 },
             )
