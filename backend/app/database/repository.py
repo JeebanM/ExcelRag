@@ -96,3 +96,22 @@ def set_app_setting(session: Session, key: str, value: str) -> None:
     else:
         row.value = value
         row.updated_at = datetime.now(timezone.utc)
+
+
+DATA_VERSION_KEY = "dataset_version"
+
+
+def get_data_version(session: Session) -> int:
+    """Return monotonically increasing dataset version for cache invalidation."""
+    raw = get_app_setting(session, DATA_VERSION_KEY)
+    try:
+        return int(raw) if raw is not None else 1
+    except ValueError:
+        return 1
+
+
+def bump_data_version(session: Session) -> int:
+    """Increment and return dataset_version inside the active DB transaction."""
+    next_ver = get_data_version(session) + 1
+    set_app_setting(session, DATA_VERSION_KEY, str(next_ver))
+    return next_ver

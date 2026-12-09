@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
@@ -9,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, Sequence
 
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
@@ -20,8 +21,19 @@ from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
-DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+DRIVE_WRITE_SCOPES = {
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.file",
+}
 OAUTH_STATE_TTL_SECONDS = 600
+
+
+def has_drive_write_scope(scopes: Sequence[str] | None) -> bool:
+    """Return True if granted scopes allow creating folders and uploading files to Drive."""
+    if not scopes:
+        return False
+    return any(s in DRIVE_WRITE_SCOPES for s in scopes)
 
 
 class DriveConfigurationError(RuntimeError):
@@ -134,6 +146,8 @@ class DriveAuthProvider(Protocol):
 
     def has_client_secrets(self) -> bool: ...
 
+    def has_write_scope(self) -> bool: ...
+
     def load_credentials(self) -> Any: ...
 
 
@@ -234,6 +248,23 @@ class OAuthDriveAuthProvider:
         _write_token_securely(token_path, creds.to_json())
         logger.info("Stored Google Drive OAuth token securely on backend.")
 
+    def _read_stored_token_scopes(self) -> list[str] | None:
+        token_path = self._token_path(for_write=False)
+        if token_path is None or not token_path.exists():
+            return None
+        try:
+            raw = json.loads(token_path.read_text(encoding="utf-8"))
+            scopes = raw.get("scopes")
+            return [str(s) for s in scopes] if isinstance(scopes, list) else None
+        except Exception:
+            return None
+
+    def has_write_scope(self) -> bool:
+        scopes = self._read_stored_token_scopes()
+        if scopes is None:
+            return False
+        return has_drive_write_scope(scopes)
+
     def load_credentials(self) -> Credentials:
         """Load stored OAuth credentials and refresh automatically if expired."""
         token_path = self._token_path(for_write=False)
@@ -242,8 +273,11 @@ class OAuthDriveAuthProvider:
                 "Google Drive is not connected via OAuth yet. Click 'Connect Google Drive' to authorize."
             )
 
+        stored_scopes = self._read_stored_token_scopes()
+        effective_scopes = stored_scopes if stored_scopes else DRIVE_SCOPES
+
         try:
-            creds = Credentials.from_authorized_user_file(str(token_path), DRIVE_SCOPES)
+            creds = Credentials.from_authorized_user_file(str(token_path), effective_scopes)
         except Exception as exc:
             raise DriveConfigurationError(
                 f"Stored OAuth token file could not be read: {exc}"
@@ -301,6 +335,9 @@ class ServiceAccountDriveAuthProvider:
         path = self._sa_path()
         return path is not None and path.exists()
 
+    def has_write_scope(self) -> bool:
+        return self.has_client_secrets()
+
     def load_credentials(self) -> Any:
         cred_path = self._sa_path()
         if cred_path is None or not cred_path.exists():
@@ -322,6 +359,9 @@ class LocalDriveAuthProvider:
         self.settings = settings
 
     def has_client_secrets(self) -> bool:
+        return False
+
+    def has_write_scope(self) -> bool:
         return False
 
     def load_credentials(self) -> Any:

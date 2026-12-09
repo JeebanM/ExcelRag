@@ -10,7 +10,7 @@ from typing import Any, Iterable, Protocol
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
@@ -19,6 +19,7 @@ from app.ingestion.drive_auth import (
     DriveAuthProvider,
     DriveConfigurationError,
     build_auth_provider,
+    has_drive_write_scope,
 )
 from app.ingestion.excel_processor import (
     ExcelValidationError,
@@ -47,6 +48,9 @@ class DriveFileMetadata:
     modified_time: datetime
     md5_checksum: str | None = None
     size: int | None = None
+    revision_id: str | None = None
+    trashed: bool = False
+    parents: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,25 @@ class DriveListResult:
 
     files: list[DriveFileMetadata]
     listing_complete: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class DriveChangeItem:
+    """Single item returned from the Google Drive Changes API."""
+
+    file_id: str
+    removed: bool
+    file_meta: DriveFileMetadata | None = None
+
+
+@dataclass(frozen=True)
+class DriveChangesResult:
+    """Incremental Changes API delta plus next start page token."""
+
+    changes: list[DriveChangeItem]
+    new_start_page_token: str | None
+    complete: bool
     error: str | None = None
 
 
@@ -69,6 +92,9 @@ class DriveStatus(BaseModel):
     auth_mode: str
     folder_id: str | None
     folder_name: str | None = None
+    has_write_scope: bool = False
+    reauthorization_required: bool = False
+    reauthorization_reason: str | None = None
     detail: str
 
 
@@ -206,6 +232,18 @@ class GoogleDriveClient:
             )
 
         connected_account = self._fetch_connected_account(service)
+        write_ok = (
+            self.auth_provider.has_write_scope()
+            if hasattr(self.auth_provider, "has_write_scope")
+            else False
+        )
+        reauth_needed = mode == "oauth" and not write_ok
+        reauth_reason = (
+            "Existing OAuth token has read-only scope. Click 'Reconnect Google Drive' to grant "
+            "https://www.googleapis.com/auth/drive permissions for uploads and migration."
+            if reauth_needed
+            else None
+        )
 
         if not effective_folder:
             return DriveStatus(
@@ -216,6 +254,9 @@ class GoogleDriveClient:
                 connected_account=connected_account,
                 auth_mode=mode,
                 folder_id=None,
+                has_write_scope=write_ok,
+                reauthorization_required=reauth_needed,
+                reauthorization_reason=reauth_reason,
                 detail=(
                     "Google Drive account authorized, but GOOGLE_DRIVE_FOLDER_ID is not set."
                 ),
@@ -240,6 +281,9 @@ class GoogleDriveClient:
                 connected_account=connected_account,
                 auth_mode=mode,
                 folder_id=effective_folder,
+                has_write_scope=write_ok,
+                reauthorization_required=reauth_needed,
+                reauthorization_reason=reauth_reason,
                 detail=str(exc),
             )
 
@@ -252,6 +296,9 @@ class GoogleDriveClient:
             auth_mode=mode,
             folder_id=effective_folder,
             folder_name=meta.get("name"),
+            has_write_scope=write_ok,
+            reauthorization_required=reauth_needed,
+            reauthorization_reason=reauth_reason,
             detail="Connected to Google Drive folder.",
         )
 
@@ -282,7 +329,7 @@ class GoogleDriveClient:
                         ),
                         fields=(
                             "nextPageToken, "
-                            "files(id, name, mimeType, modifiedTime, md5Checksum, size)"
+                            "files(id, name, mimeType, modifiedTime, md5Checksum, headRevisionId, size, trashed, parents)"
                         ),
                         pageSize=1000,
                         pageToken=pt,
@@ -292,14 +339,7 @@ class GoogleDriveClient:
                     .execute()
                 )
                 for item in response.get("files", []):
-                    meta = DriveFileMetadata(
-                        file_id=item["id"],
-                        name=item["name"],
-                        mime_type=item.get("mimeType"),
-                        modified_time=_parse_rfc3339(item.get("modifiedTime")),
-                        md5_checksum=item.get("md5Checksum"),
-                        size=int(item["size"]) if item.get("size") else None,
-                    )
+                    meta = _item_to_metadata(item)
                     if not excel_only or is_excel_drive_file(meta):
                         collected.append(meta)
                 page_token = response.get("nextPageToken")
@@ -333,10 +373,219 @@ class GoogleDriveClient:
 
         return _execute_with_backoff(_download)
 
+    def _require_write_scope(self) -> None:
+        if (
+            self.settings.google_auth_mode.strip().lower() == "oauth"
+            and hasattr(self.auth_provider, "has_write_scope")
+            and not self.auth_provider.has_write_scope()
+        ):
+            raise DrivePermissionError(
+                "Google Drive OAuth token lacks write scope (https://www.googleapis.com/auth/drive). "
+                "Click 'Reconnect Google Drive' in Drive & Ingestion to reauthorize."
+            )
+
+    def get_file_metadata(self, file_id: str) -> DriveFileMetadata:
+        """Fetch live file metadata (including checksum and revision) from Google Drive."""
+        service = self._build_service()
+        item = _execute_with_backoff(
+            lambda: service.files()
+            .get(
+                fileId=file_id,
+                fields="id, name, mimeType, modifiedTime, md5Checksum, headRevisionId, size, trashed, parents",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        return _item_to_metadata(item)
+
+    def ensure_folder(
+        self,
+        folder_name: str,
+        *,
+        parent_id: str | None = None,
+    ) -> tuple[str, str]:
+        """Find an existing non-trashed Drive folder by name or create a dedicated one."""
+        cleaned_name = folder_name.strip()
+        if not cleaned_name:
+            raise DriveConfigurationError("Folder name cannot be blank.")
+        self._require_write_scope()
+        service = self._build_service()
+
+        escaped_name = cleaned_name.replace("'", "\\'")
+        q = (
+            f"name = '{escaped_name}' "
+            f"and mimeType = '{GOOGLE_FOLDER_MIME}' "
+            "and trashed = false"
+        )
+        if parent_id:
+            q += f" and '{parent_id.strip()}' in parents"
+
+        existing = _execute_with_backoff(
+            lambda: service.files()
+            .list(
+                q=q,
+                fields="files(id, name)",
+                pageSize=5,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute()
+        )
+        matches = existing.get("files", [])
+        if matches:
+            return matches[0]["id"], matches[0]["name"]
+
+        body: dict[str, Any] = {
+            "name": cleaned_name,
+            "mimeType": GOOGLE_FOLDER_MIME,
+        }
+        if parent_id:
+            body["parents"] = [parent_id.strip()]
+
+        created = _execute_with_backoff(
+            lambda: service.files()
+            .create(
+                body=body,
+                fields="id, name",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        return created["id"], created["name"]
+
+    def upload_file(
+        self,
+        folder_id: str,
+        file_name: str,
+        content: bytes,
+        *,
+        mime_type: str | None = None,
+    ) -> DriveFileMetadata:
+        """Upload raw Excel bytes into folder_id preserving filename and content."""
+        cleaned_folder = folder_id.strip()
+        if not cleaned_folder:
+            raise DriveConfigurationError("Google Drive folder ID is required for upload.")
+        self._require_write_scope()
+        service = self._build_service()
+
+        resolved_mime = mime_type
+        if not resolved_mime:
+            resolved_mime = (
+                "application/vnd.ms-excel"
+                if file_name.lower().endswith(".xls")
+                else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
+
+        media = MediaIoBaseUpload(
+            io.BytesIO(content),
+            mimetype=resolved_mime,
+            resumable=len(content) > 512 * 1024,
+        )
+        metadata_body = {
+            "name": file_name,
+            "parents": [cleaned_folder],
+        }
+        created = _execute_with_backoff(
+            lambda: service.files()
+            .create(
+                body=metadata_body,
+                media_body=media,
+                fields="id, name, mimeType, modifiedTime, md5Checksum, headRevisionId, size, trashed, parents",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        return _item_to_metadata(created)
+
+    def get_changes_start_page_token(self) -> str:
+        """Fetch current Drive Changes API startPageToken for incremental sync."""
+        service = self._build_service()
+        resp = _execute_with_backoff(
+            lambda: service.changes()
+            .getStartPageToken(supportsAllDrives=True)
+            .execute()
+        )
+        return str(resp["startPageToken"])
+
+    def list_changes(
+        self,
+        page_token: str,
+        *,
+        folder_id: str | None = None,
+    ) -> DriveChangesResult:
+        """List incremental Drive changes since page_token, optionally scoped to folder_id."""
+        service = self._build_service()
+        changes: list[DriveChangeItem] = []
+        current_token: str | None = page_token
+        new_start_token: str | None = None
+
+        try:
+            while current_token:
+                resp = _execute_with_backoff(
+                    lambda pt=current_token: service.changes()
+                    .list(
+                        pageToken=pt,
+                        spaces="drive",
+                        fields=(
+                            "nextPageToken, newStartPageToken, "
+                            "changes(fileId, removed, file(id, name, mimeType, modifiedTime, md5Checksum, headRevisionId, size, trashed, parents))"
+                        ),
+                        pageSize=500,
+                        supportsAllDrives=True,
+                        includeItemsFromAllDrives=True,
+                    )
+                    .execute()
+                )
+                for ch in resp.get("changes", []):
+                    fid = ch["fileId"]
+                    removed = bool(ch.get("removed"))
+                    raw_file = ch.get("file")
+                    meta = _item_to_metadata(raw_file) if raw_file else None
+                    if meta and meta.trashed:
+                        removed = True
+                    if folder_id and meta and meta.parents and folder_id not in meta.parents:
+                        # File moved out of the watched folder -> treat as removed from folder scope
+                        removed = True
+                    changes.append(
+                        DriveChangeItem(file_id=fid, removed=removed, file_meta=meta)
+                    )
+                if resp.get("newStartPageToken"):
+                    new_start_token = str(resp["newStartPageToken"])
+                current_token = resp.get("nextPageToken")
+        except (DrivePermissionError, DriveAPIError, DriveConfigurationError) as exc:
+            return DriveChangesResult(
+                changes=changes,
+                new_start_page_token=new_start_token,
+                complete=False,
+                error=str(exc),
+            )
+
+        return DriveChangesResult(
+            changes=changes,
+            new_start_page_token=new_start_token,
+            complete=True,
+        )
+
+
+def _item_to_metadata(item: dict[str, Any]) -> DriveFileMetadata:
+    return DriveFileMetadata(
+        file_id=item["id"],
+        name=item.get("name", ""),
+        mime_type=item.get("mimeType"),
+        modified_time=_parse_rfc3339(item.get("modifiedTime")),
+        md5_checksum=item.get("md5Checksum"),
+        size=int(item["size"]) if item.get("size") else None,
+        revision_id=item.get("headRevisionId"),
+        trashed=bool(item.get("trashed", False)),
+        parents=tuple(item.get("parents") or ()),
+    )
+
 
 __all__ = [
     "DRIVE_SCOPES",
     "DriveAPIError",
+    "DriveChangeItem",
+    "DriveChangesResult",
     "DriveClientProtocol",
     "DriveConfigurationError",
     "DriveFileMetadata",
@@ -345,5 +594,6 @@ __all__ = [
     "DriveStatus",
     "GoogleDriveClient",
     "filter_excel_files",
+    "has_drive_write_scope",
     "is_excel_drive_file",
 ]

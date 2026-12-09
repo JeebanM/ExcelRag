@@ -134,7 +134,7 @@ def test_oauth_login_url_generation_and_callback_flow(tmp_path: Path):
                 assert login_resp.status_code == 200
                 login_data = login_resp.json()
                 assert "https://accounts.google.com/o/oauth2/auth" in login_data["authorization_url"]
-                assert "drive.readonly" in login_data["authorization_url"]
+                assert "https://www.googleapis.com/auth/drive" in login_data["authorization_url"]
                 state = login_data["state"]
 
                 # 2. Invalid CSRF state rejected

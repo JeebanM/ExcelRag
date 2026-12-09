@@ -42,6 +42,17 @@ class DailyProfit(Base):
     drive_modified_time: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    md5_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sha256_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    drive_revision_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ingestion_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="indexed"
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     last_synced_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -61,7 +72,11 @@ class SyncRun(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    sync_mode: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="full_listing"
+    )
     folder_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    changes_page_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     listing_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     files_listed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -227,3 +242,70 @@ class PipelineTrace(Base):
     )
 
     __table_args__ = (Index("ix_pipeline_traces_created_at", "created_at"),)
+
+
+class DriveFile(Base):
+    """Primary registry of source Excel files stored in Google Drive."""
+
+    __tablename__ = "drive_files"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    drive_file_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    folder_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    md5_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sha256_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    drive_modified_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    drive_revision_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ingestion_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending"
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    local_source_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    local_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_drive_files_md5_checksum", "md5_checksum"),
+        Index("ix_drive_files_status_active", "ingestion_status", "is_active"),
+    )
+
+
+class FileIngestionLog(Base):
+    """Per-file audit log for Drive uploads, checksum verifications, syncs, and errors."""
+
+    __tablename__ = "file_ingestion_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sync_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    drive_file_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    checksum_md5: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    drive_revision_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_file_ingestion_logs_drive_file_id", "drive_file_id"),
+        Index("ix_file_ingestion_logs_created_at", "created_at"),
+    )

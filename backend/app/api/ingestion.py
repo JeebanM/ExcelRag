@@ -8,9 +8,11 @@ from urllib.parse import quote_plus
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.database.models import DriveFile, FileIngestionLog
 from app.database.repository import (
     get_dataset_completeness,
     get_latest_sync_run,
@@ -25,12 +27,19 @@ from app.ingestion.drive_auth import (
 )
 from app.ingestion.drive_client import (
     DriveAPIError,
+    DriveClientProtocol,
     DrivePermissionError,
     DriveStatus,
     GoogleDriveClient,
 )
 from app.ingestion.excel_generator import generate_daily_profit_excels
 from app.ingestion.excel_processor import DatasetCompleteness
+from app.ingestion.migration_service import (
+    LocalCleanupResponse,
+    MigrationResponse,
+    cleanup_verified_local_files,
+    migrate_local_excels_to_drive,
+)
 from app.ingestion.sync_service import (
     DRIVE_FOLDER_SETTING_KEY,
     SyncResponse,
@@ -47,8 +56,58 @@ def get_oauth_provider() -> OAuthDriveAuthProvider:
     return OAuthDriveAuthProvider(get_settings())
 
 
+def get_drive_client() -> DriveClientProtocol:
+    """FastAPI dependency returning GoogleDriveClient (overridable in tests)."""
+    return GoogleDriveClient(get_settings())
+
+
 class DriveFolderConfigRequest(BaseModel):
     folder_id: str = Field(..., min_length=1, max_length=255)
+
+
+class CreateDriveFolderRequest(BaseModel):
+    folder_name: str = Field(default="ExcelRAG Source Files", min_length=1, max_length=255)
+    parent_id: str | None = Field(default=None, max_length=255)
+    save_as_active: bool = True
+
+
+class MigrateLocalRequest(BaseModel):
+    folder_id: str | None = Field(default=None, max_length=255)
+    create_folder_if_missing: bool = False
+    folder_name: str = Field(default="ExcelRAG Source Files", min_length=1, max_length=255)
+    delete_local_after_verify: bool = False
+
+
+class CleanupLocalRequest(BaseModel):
+    confirm: bool = False
+
+
+class DriveFileRegistryItem(BaseModel):
+    id: int
+    drive_file_id: str
+    folder_id: str | None = None
+    file_name: str
+    mime_type: str | None = None
+    md5_checksum: str | None = None
+    sha256_checksum: str | None = None
+    drive_modified_time: datetime | None = None
+    drive_revision_id: str | None = None
+    file_size: int | None = None
+    ingestion_status: str
+    is_active: bool
+    local_deleted: bool
+    verified_at: datetime | None = None
+    last_error: str | None = None
+    last_synced_at: datetime
+
+
+class DriveFilesListResponse(BaseModel):
+    total_registered: int
+    indexed_count: int
+    failed_count: int
+    deleted_count: int
+    local_files_remaining: int
+    files: list[DriveFileRegistryItem]
 
 
 class OAuthLoginResponse(BaseModel):
@@ -197,16 +256,21 @@ def drive_oauth_disconnect(
 
 
 @router.get("/api/drive/status", response_model=DriveStatus)
-def get_drive_status(db: Session = Depends(get_db)) -> DriveStatus:
+def get_drive_status(
+    db: Session = Depends(get_db),
+    client: DriveClientProtocol = Depends(get_drive_client),
+) -> DriveStatus:
     """Return real Google Drive credential and folder connectivity status."""
     settings = get_settings()
     folder_id = resolve_effective_drive_folder(db, settings)
-    client = GoogleDriveClient(settings)
     return client.check_connection(folder_id)
 
 
 @router.put("/api/drive/config", response_model=DriveStatus)
-def configure_drive_folder(payload: DriveFolderConfigRequest) -> DriveStatus:
+def configure_drive_folder(
+    payload: DriveFolderConfigRequest,
+    client: DriveClientProtocol = Depends(get_drive_client),
+) -> DriveStatus:
     """Save the target Google Drive folder ID on the backend and verify connection."""
     cleaned = payload.folder_id.strip()
     if not cleaned:
@@ -218,16 +282,132 @@ def configure_drive_folder(payload: DriveFolderConfigRequest) -> DriveStatus:
     with db_transaction() as session:
         set_app_setting(session, DRIVE_FOLDER_SETTING_KEY, cleaned)
 
-    settings = get_settings()
-    client = GoogleDriveClient(settings)
     return client.check_connection(cleaned)
 
 
+@router.post("/api/drive/folder/create", response_model=DriveStatus)
+def create_drive_folder(
+    payload: CreateDriveFolderRequest,
+    client: DriveClientProtocol = Depends(get_drive_client),
+) -> DriveStatus:
+    """Find or create a dedicated Google Drive folder and optionally save it as active."""
+    try:
+        folder_id, _ = client.ensure_folder(
+            payload.folder_name, parent_id=payload.parent_id
+        )
+    except DriveConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except DrivePermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except DriveAPIError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    if payload.save_as_active:
+        with db_transaction() as session:
+            set_app_setting(session, DRIVE_FOLDER_SETTING_KEY, folder_id)
+
+    return client.check_connection(folder_id)
+
+
+@router.post("/api/drive/migrate-local", response_model=MigrationResponse)
+def migrate_local_files_to_drive(
+    payload: MigrateLocalRequest | None = None,
+    client: DriveClientProtocol = Depends(get_drive_client),
+) -> MigrationResponse:
+    """Migrate local Excel files to Google Drive with download checksum verification."""
+    req = payload or MigrateLocalRequest()
+    try:
+        return migrate_local_excels_to_drive(
+            drive_client=client,
+            folder_id=req.folder_id,
+            create_folder_if_missing=req.create_folder_if_missing,
+            folder_name=req.folder_name,
+            delete_local_after_verify=req.delete_local_after_verify,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except DriveConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except DrivePermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except DriveAPIError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.post("/api/drive/cleanup-local", response_model=LocalCleanupResponse)
+def cleanup_local_verified_files(payload: CleanupLocalRequest) -> LocalCleanupResponse:
+    """Delete local Excel files ONLY after explicit confirmation and Drive/DB verification."""
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation (confirm=true) is required before deleting local Excel files.",
+        )
+    return cleanup_verified_local_files()
+
+
+@router.get("/api/drive/files", response_model=DriveFilesListResponse)
+def list_registered_drive_files(
+    include_deleted: bool = Query(default=True),
+    limit: int = Query(default=500, ge=1, le=2000),
+    db: Session = Depends(get_db),
+) -> DriveFilesListResponse:
+    """Return registered Google Drive Excel files and per-file ingestion status."""
+    stmt = select(DriveFile)
+    if not include_deleted:
+        stmt = stmt.where(DriveFile.is_active.is_(True))
+    rows = list(
+        db.scalars(stmt.order_by(DriveFile.file_name.asc()).limit(limit)).all()
+    )
+
+    settings = get_settings()
+    local_dir = settings.resolved_local_excel_dir
+    local_remaining = 0
+    if local_dir.exists() and local_dir.is_dir():
+        local_remaining = sum(
+            1
+            for p in local_dir.iterdir()
+            if p.is_file()
+            and not p.name.startswith("~$")
+            and p.suffix.lower() in {".xlsx", ".xls"}
+        )
+
+    return DriveFilesListResponse(
+        total_registered=len(rows),
+        indexed_count=sum(1 for r in rows if r.ingestion_status == "indexed" and r.is_active),
+        failed_count=sum(1 for r in rows if r.ingestion_status == "failed"),
+        deleted_count=sum(1 for r in rows if not r.is_active or r.ingestion_status == "deleted"),
+        local_files_remaining=local_remaining,
+        files=[
+            DriveFileRegistryItem(
+                id=r.id,
+                drive_file_id=r.drive_file_id,
+                folder_id=r.folder_id,
+                file_name=r.file_name,
+                mime_type=r.mime_type,
+                md5_checksum=r.md5_checksum,
+                sha256_checksum=r.sha256_checksum,
+                drive_modified_time=r.drive_modified_time,
+                drive_revision_id=r.drive_revision_id,
+                file_size=r.file_size,
+                ingestion_status=r.ingestion_status,
+                is_active=r.is_active,
+                local_deleted=r.local_deleted,
+                verified_at=r.verified_at,
+                last_error=r.last_error,
+                last_synced_at=r.last_synced_at,
+            )
+            for r in rows
+        ],
+    )
+
+
 @router.post("/api/drive/sync", response_model=SyncResponse)
-def trigger_drive_sync() -> SyncResponse:
+def trigger_drive_sync(
+    client: DriveClientProtocol = Depends(get_drive_client),
+) -> SyncResponse:
     """Synchronize Excel files from Google Drive into PostgreSQL."""
     try:
-        return sync_google_drive()
+        return sync_google_drive(drive_client=client)
     except DriveConfigurationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except DrivePermissionError as exc:
