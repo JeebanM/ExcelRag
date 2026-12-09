@@ -21,9 +21,10 @@ from app.calculation.answer_phrasing import (
 )
 from app.calculation.calculator import calculate_financial_metric
 from app.config import get_settings
-from app.database.models import PipelineTrace
-from app.database.repository import get_dataset_year_coverage
+from app.database.models import DailyProfit, PipelineTrace
+from app.database.repository import get_data_version, get_dataset_year_coverage
 from app.database.session import get_db
+from app.llm.circuit_breaker import get_circuit_breaker_registry
 from app.llm.query_parser import (
     AggregationType,
     GeminiConfigurationError,
@@ -35,10 +36,17 @@ from app.llm.query_parser import (
     ParsedFinancialQuery,
     QueryParseResult,
     TokenUsageMetrics,
+    get_cached_genai_adapter,
+    get_effective_gemini_api_key,
     parse_natural_language_query,
 )
 from app.pipeline.config_schema import PipelineConfig
 from app.pipeline.config_service import get_active_pipeline_config
+from app.query_understanding.router import (
+    ExecutionMode,
+    classify_query_route,
+    resolve_date_boundary_sql,
+)
 from app.query_understanding.temporal import TemporalParseResult, parse_temporal_query
 from app.rag.context_builder import build_rag_context
 from app.rag.query_optimizer import (
@@ -140,6 +148,10 @@ class QueryResponse(BaseModel):
     temporal_parse: TemporalParseResult | None = None
     sql_filter_applied: str | None = None
     answer_phrased_by_llm: bool = False
+    execution_mode: ExecutionMode = "deterministic_sql"
+    route_reason: str | None = None
+    gemini_called: bool = False
+    data_version: int = 1
 
 
 def _persist_analytics_and_trace(
@@ -395,6 +407,182 @@ def _run_rag_retrieval_stages(
     return rag_res.sql_filter_applied
 
 
+def _execute_rag_gemini_answer(
+    db: Session,
+    *,
+    cleaned_query: str,
+    active_cfg: PipelineConfig,
+    settings: Any,
+    transformed_queries: list[str],
+    temporal_res: TemporalParseResult | None,
+    today: date,
+    llm_policy: LLMExecutionPolicy,
+    trace_stages: list[dict[str, Any]],
+) -> tuple[str, list[SourceFileRecord], TokenUsageMetrics, bool, str | None, int]:
+    """Execute RAG retrieval + rerank + context construction + Gemini grounded reasoning."""
+    rag_res = retrieve_rag_candidates(
+        db,
+        cleaned_query,
+        active_cfg,
+        settings=settings,
+        query_variants=transformed_queries,
+        temporal_parse=temporal_res,
+        today=today,
+    )
+    rerank_res = rerank_candidates(
+        cleaned_query,
+        rag_res.candidates,
+        active_cfg.reranking,
+        settings=settings,
+        date_filter_applied=rag_res.date_filter_applied,
+        date_start=rag_res.date_start,
+        date_end=rag_res.date_end,
+        sql_filter_applied=rag_res.sql_filter_applied,
+        parsed_temporal=temporal_res,
+    )
+    ctx_res = build_rag_context(
+        cleaned_query,
+        rerank_res.candidates,
+        active_cfg.context,
+        expected_year=(
+            temporal_res.resolved_year
+            if temporal_res and temporal_res.resolved_year
+            else settings.expected_year
+        ),
+    )
+
+    trace_stages.extend(
+        [
+            {
+                "stage": "Dense Retrieval",
+                "status": "completed" if rag_res.dense_candidates > 0 else "skipped",
+                "duration_ms": rag_res.dense_latency_ms,
+                "metrics": {"candidates": rag_res.dense_candidates, "sql_filter": rag_res.sql_filter_applied},
+            },
+            {
+                "stage": "Sparse Retrieval",
+                "status": "completed" if rag_res.sparse_candidates > 0 else "skipped",
+                "duration_ms": rag_res.sparse_latency_ms,
+                "metrics": {"candidates": rag_res.sparse_candidates},
+            },
+            {
+                "stage": "Reranking",
+                "status": "skipped" if rerank_res.skipped else "completed",
+                "duration_ms": rerank_res.latency_ms,
+                "metrics": {"skip_reason": rerank_res.skip_reason, "output_count": rerank_res.output_count},
+            },
+            {
+                "stage": "Context Construction",
+                "status": "completed",
+                "duration_ms": ctx_res.latency_ms,
+                "metrics": {"included_chunks": ctx_res.included_count, "context_tokens": ctx_res.total_context_tokens},
+            },
+        ]
+    )
+
+    # Map retrieved chunks back to active Drive/DailyProfit source metadata
+    file_ids = list({c.source_file_id for c in ctx_res.included_chunks})
+    sources: list[SourceFileRecord] = []
+    if file_ids:
+        from sqlalchemy import select
+
+        dp_rows = list(
+            db.scalars(
+                select(DailyProfit)
+                .where(DailyProfit.drive_file_id.in_(file_ids))
+                .where(DailyProfit.is_active.is_(True))
+                .order_by(DailyProfit.date.asc())
+            ).all()
+        )
+        sources = [
+            SourceFileRecord(
+                date=r.date,
+                profit=float(r.profit),
+                drive_file_id=r.drive_file_id,
+                file_name=r.file_name,
+                source_type=r.source_type,
+                last_synced_at=r.last_synced_at,
+            )
+            for r in dp_rows
+        ]
+
+    if not ctx_res.included_chunks:
+        fallback_text = "No matching Excel chunks were found in the indexed Google Drive dataset."
+        usage = TokenUsageMetrics(
+            model_name="rag-no-chunks",
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            is_estimated=False,
+            llm_latency_ms=0,
+        )
+        return fallback_text, sources, usage, False, rag_res.sql_filter_applied, 0
+
+    snippet_preview = "\n".join(
+        f"- {c.file_name} ({c.sheet_name} row {c.row_number}): {c.content.splitlines()[-1]}"
+        for c in ctx_res.included_chunks[:8]
+    )
+    deterministic_summary = (
+        f"Grounded summary from {len(ctx_res.included_chunks)} retrieved Excel chunk(s):\n"
+        f"{snippet_preview}"
+    )
+
+    api_key = get_effective_gemini_api_key(settings)
+    model_name = llm_policy.primary_model.strip()
+    breaker = get_circuit_breaker_registry()
+    if not api_key or not model_name or not breaker.allow_request(
+        model_name,
+        failure_threshold=llm_policy.circuit_breaker_failure_threshold,
+        recovery_timeout_seconds=llm_policy.circuit_breaker_recovery_seconds,
+    ):
+        usage = TokenUsageMetrics(
+            model_name="rag-deterministic-fallback",
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            is_estimated=False,
+            llm_latency_ms=0,
+        )
+        return deterministic_summary, sources, usage, False, rag_res.sql_filter_applied, ctx_res.included_count
+
+    try:
+        adapter = get_cached_genai_adapter(api_key, timeout_seconds=llm_policy.timeout_seconds)
+        schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+        }
+        raw_json, usage = adapter.parse_structured(
+            model=model_name,
+            system_instruction=(
+                "Answer the user's question concisely using ONLY the retrieved Excel chunks. "
+                "Cite filenames/dates from the chunks and never invent numbers."
+            ),
+            user_query=ctx_res.rendered_prompt,
+            json_schema=schema,
+            generation_config={
+                "temperature": llm_policy.temperature,
+                "max_output_tokens": llm_policy.max_output_tokens,
+            },
+        )
+        breaker.record_success(model_name)
+        parsed_ans = json.loads(raw_json or "{}").get("answer", "").strip()
+        if parsed_ans:
+            return parsed_ans, sources, usage, True, rag_res.sql_filter_applied, ctx_res.included_count
+    except Exception as exc:
+        pipeline_logger.warning("RAG Gemini reasoning fell back to chunk summary: %s", exc)
+
+    usage = TokenUsageMetrics(
+        model_name="rag-deterministic-fallback",
+        input_tokens=0,
+        output_tokens=0,
+        total_tokens=0,
+        is_estimated=False,
+        llm_latency_ms=0,
+    )
+    return deterministic_summary, sources, usage, False, rag_res.sql_filter_applied, ctx_res.included_count
+
+
 def _temporal_to_query_parse_result(
     temporal: TemporalParseResult,
     *,
@@ -474,7 +662,29 @@ def run_financial_query(
         }
     ]
 
-    # Check exact/semantic query cache (keyed to phrasing mode as well)
+    latest_year, available_years = get_dataset_year_coverage(db)
+    data_version = get_data_version(db)
+
+    # Pre-parse temporal bounds deterministically so cache keys & router have full context
+    temporal_pre: TemporalParseResult | None = None
+    if active_cfg.temporal_filtering.enabled:
+        temporal_pre = parse_temporal_query(
+            cleaned_query,
+            today=today,
+            latest_data_year=latest_year,
+            available_years=available_years,
+            default_year_behavior=active_cfg.temporal_filtering.default_year_behavior,
+            first_week_days=active_cfg.temporal_filtering.first_week_days,
+            use_llm_fallback=False,
+            settings=settings,
+        )
+
+    cache_ds = temporal_pre.date_start.isoformat() if temporal_pre and temporal_pre.date_start else None
+    cache_de = temporal_pre.date_end.isoformat() if temporal_pre and temporal_pre.date_end else None
+    cache_metric = temporal_pre.metric if temporal_pre else None
+    cache_op = temporal_pre.operation if temporal_pre else None
+
+    # Check exact/semantic query cache (keyed to data_version, scope, and phrasing mode)
     cache_query_key = (
         cleaned_query
         if payload.enable_llm_phrasing
@@ -482,10 +692,21 @@ def run_financial_query(
     )
     query_cache = get_query_cache()
     if llm_adapter is None:
-        cached_payload, hit_type = query_cache.lookup(cache_query_key, active_cfg)
+        cached_payload, hit_type = query_cache.lookup(
+            cache_query_key,
+            active_cfg,
+            data_version=data_version,
+            date_start=cache_ds,
+            date_end=cache_de,
+            metric=cache_metric,
+            operation=cache_op,
+        )
         if cached_payload is not None:
             total_ms = _elapsed_ms(t_api_start)
             cached_payload["cache_hit"] = True
+            cached_payload["execution_mode"] = "cache"
+            cached_payload["gemini_called"] = False
+            cached_payload["data_version"] = data_version
             cached_payload["latency_ms"] = max(1, int(round(total_ms)))
             cached_payload["performance_metrics"] = PerformanceMetrics(
                 gemini_parse_ms=0.0,
@@ -499,7 +720,7 @@ def run_financial_query(
                     "stage": "Final Answer",
                     "status": "completed",
                     "duration_ms": total_ms,
-                    "metrics": {"cache_hit": hit_type},
+                    "metrics": {"cache_hit": hit_type, "data_version": data_version},
                 }
             )
             if active_cfg.advanced.pipeline_tracing:
@@ -520,8 +741,6 @@ def run_financial_query(
                 )
                 db.commit()
             return QueryResponse.model_validate(cached_payload)
-
-    latest_year, available_years = get_dataset_year_coverage(db)
 
     # Optional query transformation stage (zero extra LLM calls)
     transform_res = transform_query_deterministically(
@@ -557,7 +776,189 @@ def run_financial_query(
         system_instruction_override=active_cfg.context.system_instruction or None,
     )
 
-    temporal_res: TemporalParseResult | None = None
+    temporal_res: TemporalParseResult | None = temporal_pre
+    route_decision = (
+        classify_query_route(cleaned_query, temporal_res)
+        if llm_adapter is None and temporal_res is not None
+        else None
+    )
+
+    # Path A1: Earliest / latest date boundary query in SQL (0 Gemini calls)
+    if (
+        llm_adapter is None
+        and route_decision is not None
+        and route_decision.date_boundary_query is not None
+    ):
+        t_ret = time.perf_counter()
+        boundary = resolve_date_boundary_sql(db, route_decision.date_boundary_query)
+        ret_ms = _elapsed_ms(t_ret)
+        parsed_boundary = ParsedFinancialQuery(
+            intent="financial_query",
+            aggregation_type="COUNT",
+            start_date=boundary.earliest_date,
+            end_date=boundary.latest_date,
+            year=boundary.latest_date.year if boundary.latest_date else latest_year,
+            clarification_needed=False,
+        ) if boundary.earliest_date and boundary.latest_date else ParsedFinancialQuery(
+            intent="unsupported",
+        )
+        usage_zero = TokenUsageMetrics(
+            model_name="sql-date-boundary",
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            is_estimated=False,
+            llm_latency_ms=0,
+        )
+        pre_log_ms = max(1, int(round(_elapsed_ms(t_api_start))))
+        qid, tid, log_ms = _persist_analytics_and_trace(
+            db,
+            request_id=request_id,
+            user_query=cleaned_query,
+            parsed=parsed_boundary,
+            usage=usage_zero,
+            model_name=usage_zero.model_name,
+            latency_ms=pre_log_ms,
+            retrieved_record_count=boundary.total_active_records,
+            is_range_complete=True,
+            result_value=Decimal(boundary.total_active_records),
+            result_summary=boundary.answer_text,
+            query_status="completed",
+            active_cfg=active_cfg,
+            trace_stages=trace_stages,
+            total_latency_ms=_elapsed_ms(t_api_start),
+        )
+        total_api_ms = _elapsed_ms(t_api_start)
+        resp_boundary = QueryResponse(
+            query_id=qid,
+            status="completed",
+            answer=boundary.answer_text,
+            parsed_query=parsed_boundary,
+            calculation=None,
+            sources=[],
+            tokens=usage_zero,
+            latency_ms=max(1, int(round(total_api_ms))),
+            performance_metrics=PerformanceMetrics(
+                gemini_parse_ms=0.0,
+                postgres_retrieval_ms=ret_ms,
+                python_calculation_ms=0.0,
+                analytics_logging_ms=log_ms,
+                total_api_ms=total_api_ms,
+            ),
+            primary_model=active_cfg.llm.primary_model,
+            active_model=usage_zero.model_name,
+            cache_hit=False,
+            pipeline_trace_id=tid,
+            temporal_parse=temporal_res,
+            sql_filter_applied="SELECT MIN(date), MAX(date), COUNT(*) FROM daily_profits WHERE is_active = TRUE",
+            answer_phrased_by_llm=False,
+            execution_mode="deterministic_sql",
+            route_reason=route_decision.reason,
+            gemini_called=False,
+            data_version=data_version,
+        )
+        query_cache.store(
+            cache_query_key,
+            active_cfg,
+            resp_boundary.model_dump(mode="json"),
+            data_version=data_version,
+            date_start=cache_ds,
+            date_end=cache_de,
+            metric=cache_metric,
+            operation=cache_op,
+        )
+        return resp_boundary
+
+    # Path B: RAG + Gemini for semantic / explanation / summary / multi-sheet text queries
+    if (
+        llm_adapter is None
+        and route_decision is not None
+        and route_decision.execution_mode == "rag_gemini"
+    ):
+        t_rag_start = time.perf_counter()
+        rag_answer, rag_sources, rag_usage, rag_gemini_called, rag_sql_filter, chunk_cnt = (
+            _execute_rag_gemini_answer(
+                db,
+                cleaned_query=cleaned_query,
+                active_cfg=active_cfg,
+                settings=settings,
+                transformed_queries=transform_res.transformed_queries,
+                temporal_res=temporal_res,
+                today=today,
+                llm_policy=llm_policy,
+                trace_stages=trace_stages,
+            )
+        )
+        rag_ms = _elapsed_ms(t_rag_start)
+        parsed_rag = ParsedFinancialQuery(
+            intent="financial_query" if (temporal_res and temporal_res.date_start) else "unsupported",
+            aggregation_type="COUNT" if (temporal_res and temporal_res.date_start) else None,
+            start_date=temporal_res.date_start if temporal_res else None,
+            end_date=temporal_res.date_end if temporal_res else None,
+            year=temporal_res.resolved_year if temporal_res else latest_year,
+            clarification_needed=False,
+        )
+        pre_log_ms = max(1, int(round(_elapsed_ms(t_api_start))))
+        qid, tid, log_ms = _persist_analytics_and_trace(
+            db,
+            request_id=request_id,
+            user_query=cleaned_query,
+            parsed=parsed_rag,
+            usage=rag_usage,
+            model_name=rag_usage.model_name,
+            latency_ms=pre_log_ms,
+            retrieved_record_count=chunk_cnt,
+            is_range_complete=True,
+            result_value=None,
+            result_summary=rag_answer,
+            query_status="completed",
+            active_cfg=active_cfg,
+            primary_model=active_cfg.llm.primary_model,
+            active_model=rag_usage.model_name,
+            trace_stages=trace_stages,
+            total_latency_ms=_elapsed_ms(t_api_start),
+        )
+        total_api_ms = _elapsed_ms(t_api_start)
+        resp_rag = QueryResponse(
+            query_id=qid,
+            status="completed",
+            answer=rag_answer,
+            parsed_query=parsed_rag,
+            calculation=None,
+            sources=rag_sources,
+            tokens=rag_usage,
+            latency_ms=max(1, int(round(total_api_ms))),
+            performance_metrics=PerformanceMetrics(
+                gemini_parse_ms=float(rag_usage.llm_latency_ms),
+                postgres_retrieval_ms=rag_ms,
+                python_calculation_ms=0.0,
+                analytics_logging_ms=log_ms,
+                total_api_ms=total_api_ms,
+            ),
+            primary_model=active_cfg.llm.primary_model,
+            active_model=rag_usage.model_name,
+            cache_hit=False,
+            pipeline_trace_id=tid,
+            temporal_parse=temporal_res,
+            sql_filter_applied=rag_sql_filter,
+            answer_phrased_by_llm=rag_gemini_called,
+            execution_mode="rag_gemini",
+            route_reason=route_decision.reason,
+            gemini_called=rag_gemini_called,
+            data_version=data_version,
+        )
+        query_cache.store(
+            cache_query_key,
+            active_cfg,
+            resp_rag.model_dump(mode="json"),
+            data_version=data_version,
+            date_start=cache_ds,
+            date_end=cache_de,
+            metric=cache_metric,
+            operation=cache_op,
+        )
+        return resp_rag
+
     parse_result: QueryParseResult | None = None
     t_parse_start = time.perf_counter()
 
@@ -830,6 +1231,13 @@ def run_financial_query(
             temporal_parse=temporal_res,
             sql_filter_applied=None,
             answer_phrased_by_llm=False,
+            execution_mode="clarification" if parsed.intent == "clarification_needed" else "deterministic_sql",
+            route_reason=route_decision.reason if route_decision else None,
+            gemini_called=(
+                llm_adapter is not None
+                or (temporal_res is not None and temporal_res.parser_source == "gemini")
+            ),
+            data_version=data_version,
         )
 
     assert parsed.start_date is not None
@@ -1049,9 +1457,26 @@ def run_financial_query(
         temporal_parse=temporal_res,
         sql_filter_applied=sql_filter_desc,
         answer_phrased_by_llm=phrased_by_llm,
+        execution_mode="deterministic_sql",
+        route_reason=route_decision.reason if route_decision else "Parsed financial query executed deterministically.",
+        gemini_called=(
+            llm_adapter is not None
+            or phrased_by_llm
+            or (temporal_res is not None and temporal_res.parser_source == "gemini")
+        ),
+        data_version=data_version,
     )
 
     if llm_adapter is None:
-        query_cache.store(cache_query_key, active_cfg, response_obj.model_dump(mode="json"))
+        query_cache.store(
+            cache_query_key,
+            active_cfg,
+            response_obj.model_dump(mode="json"),
+            data_version=data_version,
+            date_start=cache_ds,
+            date_end=cache_de,
+            metric=cache_metric,
+            operation=cache_op,
+        )
 
     return response_obj

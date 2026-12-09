@@ -59,23 +59,47 @@ class QueryResponseCache:
         ).hexdigest()[:12]
 
     @staticmethod
-    def _exact_key(query: str, fingerprint: str) -> str:
+    def _exact_key(
+        query: str,
+        fingerprint: str,
+        *,
+        data_version: int = 1,
+        date_start: str | None = None,
+        date_end: str | None = None,
+        metric: str | None = None,
+        operation: str | None = None,
+    ) -> str:
         norm = re.sub(r"\s+", " ", query.strip().lower())
-        return hashlib.sha1(f"{fingerprint}:{norm}".encode("utf-8")).hexdigest()
+        scope_part = f"dv={data_version}|ds={date_start or ''}|de={date_end or ''}|m={metric or ''}|op={operation or ''}"
+        return hashlib.sha1(f"{fingerprint}:{scope_part}:{norm}".encode("utf-8")).hexdigest()
 
     def lookup(
         self,
         query: str,
         config: PipelineConfig,
+        *,
+        data_version: int = 1,
+        date_start: str | None = None,
+        date_end: str | None = None,
+        metric: str | None = None,
+        operation: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """Return (cached_payload, hit_type) if exact or semantic cache matches within TTL."""
+        """Return (cached_payload, hit_type) if exact or semantic cache matches within TTL & data_version."""
         qo = config.query_optimization
         if not qo.exact_cache_enabled and not qo.semantic_cache_enabled:
             return None, None
 
         now = time.monotonic()
         fp = self._config_fingerprint(config)
-        exact_k = self._exact_key(query, fp)
+        exact_k = self._exact_key(
+            query,
+            fp,
+            data_version=data_version,
+            date_start=date_start,
+            date_end=date_end,
+            metric=metric,
+            operation=operation,
+        )
 
         with self._lock:
             # Prune expired
@@ -96,7 +120,7 @@ class QueryResponseCache:
             q_vec = embed_texts([query], config.embedding).vectors[0]
             with self._lock:
                 for k, entry in reversed(list(self._entries.items())):
-                    if not k.startswith(fp) and entry.query_vector is None:
+                    if entry.response_payload.get("data_version", 1) != data_version:
                         continue
                     if entry.query_vector is not None and len(entry.query_vector) == len(q_vec):
                         sim = compute_similarity(q_vec, entry.query_vector, metric="cosine")
@@ -111,18 +135,34 @@ class QueryResponseCache:
         query: str,
         config: PipelineConfig,
         response_payload: dict[str, Any],
+        *,
+        data_version: int = 1,
+        date_start: str | None = None,
+        date_end: str | None = None,
+        metric: str | None = None,
+        operation: str | None = None,
     ) -> None:
         qo = config.query_optimization
         if not qo.exact_cache_enabled and not qo.semantic_cache_enabled:
             return
 
         fp = self._config_fingerprint(config)
-        exact_k = self._exact_key(query, fp)
+        exact_k = self._exact_key(
+            query,
+            fp,
+            data_version=data_version,
+            date_start=date_start,
+            date_end=date_end,
+            metric=metric,
+            operation=operation,
+        )
         q_vec = (
             embed_texts([query], config.embedding).vectors[0]
             if qo.semantic_cache_enabled
             else None
         )
+        stored_payload = dict(response_payload)
+        stored_payload["data_version"] = data_version
 
         with self._lock:
             self._max_entries = config.advanced.cache_max_entries
@@ -130,7 +170,7 @@ class QueryResponseCache:
                 cache_key=exact_k,
                 query_text=query,
                 query_vector=q_vec,
-                response_payload=dict(response_payload),
+                response_payload=stored_payload,
                 created_at=time.monotonic(),
                 ttl_seconds=qo.cache_ttl_seconds,
             )
