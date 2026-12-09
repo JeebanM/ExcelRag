@@ -129,6 +129,14 @@ export default function OverviewSection({
             value={`${config.retrieval.strategy} (K=${config.retrieval.final_k})`}
           />
           <SummaryItem
+            label="Temporal Filtering"
+            value={
+              config.temporal_filtering?.enabled !== false
+                ? `Enabled (1st wk=${config.temporal_filtering?.first_week_days ?? 7}d, cap=${config.temporal_filtering?.max_files_cap ?? 366})`
+                : "Disabled"
+            }
+          />
+          <SummaryItem
             label="Reranking Status"
             value={
               config.reranking.enabled

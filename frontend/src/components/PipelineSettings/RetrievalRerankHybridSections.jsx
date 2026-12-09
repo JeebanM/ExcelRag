@@ -6,7 +6,7 @@ import {
   testRetrievalPipeline,
 } from "../../services/api.js";
 
-export function RetrievalSection({ retrieval, hybrid, onChange, addToast }) {
+export function RetrievalSection({ retrieval, hybrid, temporalFiltering, onChange, addToast }) {
   const [testQuery, setTestQuery] = useState("profit January 2026");
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState(null);
@@ -15,7 +15,7 @@ export function RetrievalSection({ retrieval, hybrid, onChange, addToast }) {
     if (!testQuery.trim()) return;
     setTesting(true);
     try {
-      const res = await testRetrievalPipeline(testQuery, retrieval, hybrid);
+      const res = await testRetrievalPipeline(testQuery, retrieval, hybrid, temporalFiltering);
       setResult(res);
       addToast({
         type: "success",
@@ -223,11 +223,23 @@ export function RetrievalSection({ retrieval, hybrid, onChange, addToast }) {
               <StatusBadge tone="info" showIcon={false}>
                 {result.retrieval_method}
               </StatusBadge>
+              {result.date_filter_applied && (
+                <StatusBadge tone="success" showIcon={false}>
+                  Date Range: {result.date_start} &rarr; {result.date_end}
+                </StatusBadge>
+              )}
               <span>Returned: {result.final_count}</span>
               <span>Dense: {result.dense_latency_ms} ms</span>
               <span>Sparse: {result.sparse_latency_ms} ms</span>
               <span>Total: {result.total_latency_ms} ms</span>
             </div>
+
+            {result.sql_filter_applied && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-slate-700">
+                <span className="font-semibold text-slate-900">SQL Filter: </span>
+                {result.sql_filter_applied}
+              </div>
+            )}
 
             <div className="max-h-72 overflow-auto rounded-lg border border-slate-200">
               <table className="w-full border-collapse text-left text-xs">
@@ -271,6 +283,7 @@ export function RetrievalSection({ retrieval, hybrid, onChange, addToast }) {
 export function RerankingSection({
   reranking,
   retrieval,
+  temporalFiltering,
   onChange,
   addToast,
 }) {
@@ -282,11 +295,18 @@ export function RerankingSection({
     if (!testQuery.trim()) return;
     setTesting(true);
     try {
-      const res = await testRerankingPipeline(testQuery, reranking, retrieval);
+      const res = await testRerankingPipeline(
+        testQuery,
+        reranking,
+        retrieval,
+        temporalFiltering
+      );
       setResult(res);
       addToast({
         type: "success",
-        title: res.skipped ? "Reranking skipped (disabled)" : "Reranking completed",
+        title: res.skipped
+          ? `Reranking skipped (${res.skip_reason || "disabled"})`
+          : "Reranking completed",
         message: `${res.output_count} chunk(s) in ${res.latency_ms} ms.`,
       });
     } catch (err) {
@@ -453,10 +473,42 @@ export function RerankingSection({
           <div className="mt-4 space-y-3">
             <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
               <StatusBadge tone={result.skipped ? "neutral" : "success"} showIcon={false}>
-                {result.skipped ? "Skipped (Disabled)" : `${result.provider} · ${result.latency_ms} ms`}
+                {result.skipped
+                  ? `Skipped (${result.skip_reason || "Disabled"})`
+                  : `${result.provider} · ${result.latency_ms} ms`}
               </StatusBadge>
               <span>In: {result.input_count} &rarr; Out: {result.output_count}</span>
+              {result.effective_final_k > 0 && (
+                <span>Effective K: {result.effective_final_k}</span>
+              )}
+              {result.out_of_range_count > 0 && (
+                <StatusBadge tone="error" showIcon={false}>
+                  {result.out_of_range_count} Out of Range
+                </StatusBadge>
+              )}
             </div>
+
+            {(result.date_filter_applied || result.sql_filter_applied || result.parsed_temporal) && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
+                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+                  <span>
+                    <strong className="text-slate-700">Parsed Date Range:</strong>{" "}
+                    {result.date_start && result.date_end
+                      ? `${result.date_start} to ${result.date_end}`
+                      : "None (non-temporal)"}
+                  </span>
+                  {result.parsed_temporal && (
+                    <span className="text-slate-600">
+                      granularity={result.parsed_temporal.granularity}, op={result.parsed_temporal.operation}
+                    </span>
+                  )}
+                </div>
+                <div className="font-mono text-[11px] text-slate-700 break-all">
+                  <strong className="text-slate-800">SQL Filter:</strong>{" "}
+                  {result.sql_filter_applied || "None"}
+                </div>
+              </div>
+            )}
 
             <div className="max-h-72 overflow-auto rounded-lg border border-slate-200">
               <table className="w-full border-collapse text-left text-xs">
@@ -465,28 +517,51 @@ export function RerankingSection({
                     <th className="px-3 py-2">Before</th>
                     <th className="px-3 py-2">After</th>
                     <th className="px-3 py-2">File</th>
+                    <th className="px-3 py-2">Range</th>
                     <th className="px-3 py-2 text-right">Orig Score</th>
                     <th className="px-3 py-2 text-right">Rerank Score</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {result.comparisons.map((row) => (
-                    <tr key={row.chunk_id} className="hover:bg-slate-50/70">
-                      <td className="px-3 py-2 font-mono text-slate-500">#{row.before_rank}</td>
-                      <td className="px-3 py-2 font-mono font-semibold text-slate-900">
-                        #{row.after_rank}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-slate-800">
-                        {row.file_name}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600">
-                        {row.original_score.toFixed(4)}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums text-brand-700">
-                        {row.rerank_score.toFixed(4)}
-                      </td>
-                    </tr>
-                  ))}
+                  {result.comparisons.map((row) => {
+                    const outOfRange = row.in_date_range === false;
+                    return (
+                      <tr
+                        key={row.chunk_id}
+                        className={
+                          outOfRange
+                            ? "bg-red-50 text-red-900 hover:bg-red-100/70"
+                            : "hover:bg-slate-50/70"
+                        }
+                      >
+                        <td className="px-3 py-2 font-mono text-slate-500">#{row.before_rank}</td>
+                        <td className="px-3 py-2 font-mono font-semibold">
+                          #{row.after_rank}
+                        </td>
+                        <td
+                          className={`px-3 py-2 font-mono text-[11px] ${
+                            outOfRange ? "font-semibold text-red-700" : "text-slate-800"
+                          }`}
+                        >
+                          {row.file_name}
+                        </td>
+                        <td className="px-3 py-2">
+                          <StatusBadge
+                            tone={outOfRange ? "error" : "success"}
+                            showIcon={false}
+                          >
+                            {outOfRange ? "Out of range" : "In range"}
+                          </StatusBadge>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600">
+                          {row.original_score.toFixed(4)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums text-brand-700">
+                          {row.rerank_score.toFixed(4)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

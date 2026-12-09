@@ -204,24 +204,55 @@ export function testChunkingPipeline(chunkingConfig = null, sampleLimit = 5) {
   });
 }
 
-export function testRetrievalPipeline(query, retrievalConfig = null, hybridConfig = null) {
+export function testRetrievalPipeline(
+  query,
+  retrievalConfig = null,
+  hybridConfig = null,
+  temporalFilteringConfig = null
+) {
   return request("/api/pipeline/test-retrieval", {
     method: "POST",
     body: JSON.stringify({
       query,
       retrieval_config: retrievalConfig,
       hybrid_config: hybridConfig,
+      temporal_filtering_config: temporalFilteringConfig,
     }),
   });
 }
 
-export function testRerankingPipeline(query, rerankingConfig = null, retrievalConfig = null) {
+export function testRerankingPipeline(
+  query,
+  rerankingConfig = null,
+  retrievalConfig = null,
+  temporalFilteringConfig = null
+) {
   return request("/api/pipeline/test-reranking", {
     method: "POST",
     body: JSON.stringify({
       query,
       reranking_config: rerankingConfig,
       retrieval_config: retrievalConfig,
+      temporal_filtering_config: temporalFilteringConfig,
+    }),
+  });
+}
+
+export function testQueryPipeline(
+  query,
+  {
+    temporalFilteringConfig = null,
+    retrievalConfig = null,
+    rerankingConfig = null,
+  } = {}
+) {
+  return request("/api/pipeline/test-query", {
+    method: "POST",
+    body: JSON.stringify({
+      query,
+      temporal_filtering_config: temporalFilteringConfig,
+      retrieval_config: retrievalConfig,
+      reranking_config: rerankingConfig,
     }),
   });
 }

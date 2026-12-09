@@ -5,6 +5,8 @@ import {
   Layers,
   Scissors,
   Search,
+  CalendarRange,
+  FlaskConical,
   ArrowUpDown,
   GitMerge,
   FileText,
@@ -31,6 +33,8 @@ import {
   QueryOptimizationSection,
   AdvancedSection,
 } from "./ContextQueryOptAdvancedSections.jsx";
+import TemporalFilteringSection from "./TemporalFilteringSection.jsx";
+import TestQueryDebugSection from "./TestQueryDebugSection.jsx";
 import MonitoringSection from "./MonitoringSection.jsx";
 import {
   activatePipelineConfigVersion,
@@ -52,10 +56,12 @@ const SECTIONS = [
   { id: "embedding", label: "Embedding Configuration", icon: Layers },
   { id: "chunking", label: "Chunking Configuration", icon: Scissors },
   { id: "retrieval", label: "Retrieval Configuration", icon: Search },
+  { id: "temporal", label: "Temporal Filtering", icon: CalendarRange },
   { id: "reranking", label: "Reranking Configuration", icon: ArrowUpDown },
   { id: "hybrid", label: "Hybrid Search Configuration", icon: GitMerge },
   { id: "context", label: "Context Management", icon: FileText },
   { id: "query_opt", label: "Query Optimization", icon: Sparkles },
+  { id: "test_query", label: "Test Query Debug", icon: FlaskConical },
   { id: "monitoring", label: "Performance & Monitoring", icon: Activity },
   { id: "advanced", label: "Advanced Settings", icon: Settings2 },
 ];
@@ -496,8 +502,18 @@ export default function PipelineSettingsDashboard({ addToast }) {
             <RetrievalSection
               retrieval={draftConfig.retrieval}
               hybrid={draftConfig.hybrid}
+              temporalFiltering={draftConfig.temporal_filtering}
               onChange={(nextRet) => updateSectionDraft("retrieval", nextRet)}
               addToast={addToast}
+            />
+          )}
+
+          {activeSection === "temporal" && (
+            <TemporalFilteringSection
+              temporal={draftConfig.temporal_filtering}
+              onChange={(nextTemporal) =>
+                updateSectionDraft("temporal_filtering", nextTemporal)
+              }
             />
           )}
 
@@ -505,6 +521,7 @@ export default function PipelineSettingsDashboard({ addToast }) {
             <RerankingSection
               reranking={draftConfig.reranking}
               retrieval={draftConfig.retrieval}
+              temporalFiltering={draftConfig.temporal_filtering}
               onChange={(nextRerank) => updateSectionDraft("reranking", nextRerank)}
               addToast={addToast}
             />
@@ -530,6 +547,15 @@ export default function PipelineSettingsDashboard({ addToast }) {
               onChange={(nextQo) =>
                 updateSectionDraft("query_optimization", nextQo)
               }
+            />
+          )}
+
+          {activeSection === "test_query" && (
+            <TestQueryDebugSection
+              temporalFiltering={draftConfig.temporal_filtering}
+              retrieval={draftConfig.retrieval}
+              reranking={draftConfig.reranking}
+              addToast={addToast}
             />
           )}
 

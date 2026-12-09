@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import math
 import time
 from typing import Any
@@ -12,11 +12,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
+from app.calculation.answer_phrasing import build_deterministic_answer
+from app.calculation.calculator import calculate_financial_metric
 from app.config import get_settings
 from app.database.models import ChunkIndexState, PipelineTrace, QueryAnalytic
+from app.database.repository import get_dataset_year_coverage
 from app.database.session import get_db
 from app.llm.circuit_breaker import CircuitBreakerSnapshot, get_circuit_breaker_registry
 from app.llm.query_parser import (
+    AggregationType,
     get_cached_genai_adapter,
     get_effective_gemini_api_key,
     mask_api_key,
@@ -30,6 +34,7 @@ from app.pipeline.config_schema import (
     ProfileMode,
     RerankingConfig,
     RetrievalConfig,
+    TemporalFilteringConfig,
     apply_profile_preset,
 )
 from app.pipeline.config_service import (
@@ -43,12 +48,14 @@ from app.pipeline.config_service import (
     reset_pipeline_config,
     save_pipeline_config,
 )
+from app.query_understanding.temporal import TemporalParseResult, parse_temporal_query
 from app.rag.chunker import ChunkSourceRow, GeneratedChunk, chunk_excel_rows
 from app.rag.embeddings import embed_texts
 from app.rag.query_optimizer import get_query_cache
 from app.rag.reranker import RerankOutcome, rerank_candidates
 from app.rag.retriever import RagRetrievalOutcome, retrieve_rag_candidates
 from app.rag.vector_store import ReindexResult, load_source_rows_from_db, reindex_all_documents
+from app.retrieval.date_retriever import retrieve_records_by_date_range
 
 router = APIRouter(tags=["Pipeline Configuration & Monitoring"])
 
@@ -122,12 +129,56 @@ class TestRetrievalRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1000)
     retrieval_config: RetrievalConfig | None = None
     hybrid_config: HybridSearchConfig | None = None
+    temporal_filtering_config: TemporalFilteringConfig | None = None
 
 
 class TestRerankingRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1000)
     reranking_config: RerankingConfig | None = None
     retrieval_config: RetrievalConfig | None = None
+    temporal_filtering_config: TemporalFilteringConfig | None = None
+
+
+class TestQueryRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=1000)
+    temporal_filtering_config: TemporalFilteringConfig | None = None
+    retrieval_config: RetrievalConfig | None = None
+    reranking_config: RerankingConfig | None = None
+
+
+class TestQueryMatchedFile(BaseModel):
+    date: str | None = None
+    file_name: str
+    profit: float | None = None
+    source_id: str
+    in_date_range: bool = True
+    score: float | None = None
+
+
+class TestQueryAggregateDebug(BaseModel):
+    operation: str
+    start_date: str | None = None
+    end_date: str | None = None
+    has_data: bool = False
+    result_value: float | None = None
+    formatted_result: str = "N/A"
+    record_count: int = 0
+    expected_days: int = 0
+    is_range_complete: bool = True
+    missing_dates: list[str] = []
+
+
+class TestQueryDebugResponse(BaseModel):
+    query: str
+    parsed_temporal: TemporalParseResult
+    sql_filter_applied: str | None = None
+    date_filter_applied: bool = False
+    reranking_skipped: bool = True
+    reranking_skip_reason: str | None = None
+    files_matched: list[TestQueryMatchedFile] = []
+    computed_aggregate: TestQueryAggregateDebug | None = None
+    answer_preview: str
+    latency_ms: float
 
 
 class PipelineMetricsResponse(BaseModel):
@@ -189,6 +240,7 @@ def _supported_options_payload() -> dict[str, Any]:
             "mmr",
         ],
         "reranking_providers": ["local_cross_scorer", "gemini_reranker"],
+        "default_year_behaviors": ["latest_data_year", "clock_year"],
         "profiles": ["fast", "balanced", "high_accuracy", "custom"],
     }
 
@@ -592,7 +644,7 @@ def test_retrieval_pipeline(
     payload: TestRetrievalRequest,
     db: Session = Depends(get_db),
 ) -> RagRetrievalOutcome:
-    """Execute live RAG retrieval with optional override retrieval/hybrid settings."""
+    """Execute live RAG retrieval with optional override retrieval/hybrid/temporal settings."""
     settings = get_settings()
     cfg, _ = get_active_pipeline_config(db, settings=settings)
     effective = cfg.model_copy(deep=True)
@@ -600,8 +652,16 @@ def test_retrieval_pipeline(
         effective.retrieval = payload.retrieval_config
     if payload.hybrid_config is not None:
         effective.hybrid = payload.hybrid_config
+    if payload.temporal_filtering_config is not None:
+        effective.temporal_filtering = payload.temporal_filtering_config
 
-    return retrieve_rag_candidates(db, payload.query, effective, settings=settings)
+    return retrieve_rag_candidates(
+        db,
+        payload.query,
+        effective,
+        settings=settings,
+        today=date.today(),
+    )
 
 
 @router.post("/api/pipeline/test-reranking", response_model=RerankOutcome)
@@ -609,7 +669,7 @@ def test_reranking_pipeline(
     payload: TestRerankingRequest,
     db: Session = Depends(get_db),
 ) -> RerankOutcome:
-    """Execute retrieval + reranking and return before/after ranking comparisons."""
+    """Execute retrieval + reranking and return before/after ranking + date-range checks."""
     settings = get_settings()
     cfg, _ = get_active_pipeline_config(db, settings=settings)
     effective = cfg.model_copy(deep=True)
@@ -617,8 +677,16 @@ def test_reranking_pipeline(
         effective.retrieval = payload.retrieval_config
     if payload.reranking_config is not None:
         effective.reranking = payload.reranking_config
+    if payload.temporal_filtering_config is not None:
+        effective.temporal_filtering = payload.temporal_filtering_config
 
-    retrieval = retrieve_rag_candidates(db, payload.query, effective, settings=settings)
+    retrieval = retrieve_rag_candidates(
+        db,
+        payload.query,
+        effective,
+        settings=settings,
+        today=date.today(),
+    )
     return rerank_candidates(
         payload.query,
         retrieval.candidates,
@@ -628,6 +696,145 @@ def test_reranking_pipeline(
         date_start=retrieval.date_start,
         date_end=retrieval.date_end,
         sql_filter_applied=retrieval.sql_filter_applied,
+        parsed_temporal=retrieval.parsed_temporal,
+    )
+
+
+@router.post("/api/pipeline/test-query", response_model=TestQueryDebugResponse)
+def test_query_debug_pipeline(
+    payload: TestQueryRequest,
+    db: Session = Depends(get_db),
+) -> TestQueryDebugResponse:
+    """Run temporal parse, SQL filter, deterministic aggregate, and chunk preview for debugging."""
+    t0 = time.perf_counter()
+    settings = get_settings()
+    cfg, _ = get_active_pipeline_config(db, settings=settings)
+    effective = cfg.model_copy(deep=True)
+    if payload.temporal_filtering_config is not None:
+        effective.temporal_filtering = payload.temporal_filtering_config
+    if payload.retrieval_config is not None:
+        effective.retrieval = payload.retrieval_config
+    if payload.reranking_config is not None:
+        effective.reranking = payload.reranking_config
+
+    today_dt = date.today()
+    latest_year, available_years = get_dataset_year_coverage(db)
+    temporal = parse_temporal_query(
+        payload.query,
+        today=today_dt,
+        latest_data_year=latest_year,
+        available_years=available_years,
+        default_year_behavior=effective.temporal_filtering.default_year_behavior,
+        first_week_days=effective.temporal_filtering.first_week_days,
+        use_llm_fallback=False,
+        settings=settings,
+    )
+
+    rag_res = retrieve_rag_candidates(
+        db,
+        payload.query,
+        effective,
+        settings=settings,
+        temporal_parse=temporal if effective.temporal_filtering.enabled else None,
+        today=today_dt,
+    )
+    rerank_res = rerank_candidates(
+        payload.query,
+        rag_res.candidates,
+        effective.reranking,
+        settings=settings,
+        date_filter_applied=rag_res.date_filter_applied,
+        date_start=rag_res.date_start,
+        date_end=rag_res.date_end,
+        sql_filter_applied=rag_res.sql_filter_applied,
+        parsed_temporal=temporal,
+    )
+
+    computed_agg: TestQueryAggregateDebug | None = None
+    matched_files: list[TestQueryMatchedFile] = []
+    answer_preview = ""
+
+    if temporal.needs_clarification:
+        answer_preview = temporal.clarification_question or "Clarification needed."
+    elif (
+        effective.temporal_filtering.enabled
+        and temporal.date_start is not None
+        and temporal.date_end is not None
+    ):
+        op_map: dict[str, AggregationType] = {
+            "sum": "SUM",
+            "avg": "AVG",
+            "max": "MAX",
+            "min": "MIN",
+            "list": "COUNT",
+            "compare": "SUM",
+            "none": "SUM",
+        }
+        agg_op = op_map.get(temporal.operation, "SUM")
+        sql_ret = retrieve_records_by_date_range(
+            db,
+            start_date=temporal.date_start,
+            end_date=temporal.date_end,
+            aggregation_type=agg_op,
+            expected_year=None,
+        )
+        calc = calculate_financial_metric(sql_ret)
+        answer_preview = build_deterministic_answer(calc)
+        computed_agg = TestQueryAggregateDebug(
+            operation=agg_op,
+            start_date=calc.start_date.isoformat(),
+            end_date=calc.end_date.isoformat(),
+            has_data=calc.has_data,
+            result_value=float(calc.result_value) if calc.result_value is not None else None,
+            formatted_result=calc.formatted_result,
+            record_count=calc.record_count,
+            expected_days=calc.expected_days,
+            is_range_complete=calc.is_range_complete,
+            missing_dates=calc.missing_dates,
+        )
+        matched_files = [
+            TestQueryMatchedFile(
+                date=rec.date.isoformat(),
+                file_name=rec.file_name,
+                profit=float(rec.profit),
+                source_id=rec.drive_file_id,
+                in_date_range=(temporal.date_start <= rec.date <= temporal.date_end),
+            )
+            for rec in calc.supporting_records
+        ]
+    else:
+        matched_files = [
+            TestQueryMatchedFile(
+                date=c.record_date,
+                file_name=c.file_name,
+                profit=float(c.metadata.get("profit")) if isinstance(c.metadata.get("profit"), (int, float)) else None,
+                source_id=c.source_file_id,
+                in_date_range=True,
+                score=c.score,
+            )
+            for c in rerank_res.candidates
+        ]
+        answer_preview = (
+            f"Non-temporal retrieval returned {len(matched_files)} candidate chunk(s) "
+            f"(score_threshold={effective.reranking.score_threshold})."
+        )
+
+    return TestQueryDebugResponse(
+        query=payload.query,
+        parsed_temporal=temporal,
+        sql_filter_applied=rag_res.sql_filter_applied
+        or (
+            f"WHERE date BETWEEN '{temporal.date_start.isoformat()}' AND '{temporal.date_end.isoformat()}'"
+            if temporal.date_start and temporal.date_end
+            else None
+        ),
+        date_filter_applied=rag_res.date_filter_applied,
+        reranking_skipped=rerank_res.skipped,
+        reranking_skip_reason=rerank_res.skip_reason,
+        files_matched=matched_files,
+        computed_aggregate=computed_agg,
+        answer_preview=answer_preview,
+        latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
     )
 
 

@@ -511,15 +511,29 @@ function TelemetryStrip({
 
 function ParsedQueryCard({ response }) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-4">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-        Structured Query JSON
-      </h3>
-      <p className="mt-1 text-xs text-slate-500">
-        Validated parameters sent to PostgreSQL date index (LLM never touches Excel rows).
-      </p>
-      <pre className="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-slate-800">
-        {JSON.stringify(response.parsed_query, null, 2)}
+    <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+      <div>
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+          Structured Query JSON
+        </h3>
+        <p className="mt-1 text-xs text-slate-500">
+          Validated parameters sent to PostgreSQL date index (LLM never touches Excel rows).
+        </p>
+      </div>
+      {response.sql_filter_applied && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-slate-700 break-all">
+          <span className="font-semibold text-slate-900">SQL Filter: </span>
+          {response.sql_filter_applied}
+        </div>
+      )}
+      <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-slate-800">
+        {JSON.stringify(
+          response.temporal_parse
+            ? { parsed_query: response.parsed_query, temporal_parse: response.temporal_parse }
+            : response.parsed_query,
+          null,
+          2
+        )}
       </pre>
     </div>
   );

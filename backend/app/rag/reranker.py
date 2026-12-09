@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from app.config import Settings
 from app.llm.query_parser import get_effective_gemini_api_key
 from app.pipeline.config_schema import RerankingConfig
+from app.query_understanding.temporal import TemporalParseResult
 from app.rag.retriever import RetrievedChunkCandidate
 
 logger = logging.getLogger("excelrag.reranker")
@@ -62,6 +63,7 @@ class RerankOutcome(BaseModel):
     date_start: str | None = None
     date_end: str | None = None
     sql_filter_applied: str | None = None
+    parsed_temporal: TemporalParseResult | None = None
     latency_ms: float
     fallback_triggered: bool = False
     error_message: str | None = None
@@ -213,6 +215,7 @@ def rerank_candidates(
     date_start: str | None = None,
     date_end: str | None = None,
     sql_filter_applied: str | None = None,
+    parsed_temporal: TemporalParseResult | None = None,
     scorer: GeminiRerankScorerProtocol | None = None,
 ) -> RerankOutcome:
     """Rerank non-temporal chunks or skip cleanly when an exact date range already matched."""
@@ -262,6 +265,7 @@ def rerank_candidates(
             date_start=date_start,
             date_end=date_end,
             sql_filter_applied=sql_filter_applied,
+            parsed_temporal=parsed_temporal,
             latency_ms=0.0,
             candidates=kept,
             comparisons=comparisons,
@@ -293,6 +297,7 @@ def rerank_candidates(
             date_start=date_start,
             date_end=date_end,
             sql_filter_applied=sql_filter_applied,
+            parsed_temporal=parsed_temporal,
             latency_ms=0.0,
             candidates=[],
             comparisons=[],
@@ -387,6 +392,7 @@ def rerank_candidates(
         date_start=date_start,
         date_end=date_end,
         sql_filter_applied=sql_filter_applied,
+        parsed_temporal=parsed_temporal,
         latency_ms=elapsed_ms,
         fallback_triggered=fallback_triggered,
         error_message=error_message,
