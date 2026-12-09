@@ -30,6 +30,7 @@ export default function QueryWorkspace({
   addToast,
 }) {
   const [queryText, setQueryText] = useState("");
+  const [enableLlmPhrasing, setEnableLlmPhrasing] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [validationError, setValidationError] = useState("");
   const [apiError, setApiError] = useState("");
@@ -51,7 +52,7 @@ export default function QueryWorkspace({
     setSubmitting(true);
 
     try {
-      const result = await submitFinancialQuery(trimmed);
+      const result = await submitFinancialQuery(trimmed, enableLlmPhrasing);
       const item = {
         id: `${result.query_id}-${Date.now()}`,
         prompt: trimmed,
@@ -134,6 +135,18 @@ export default function QueryWorkspace({
               <Send className="h-4 w-4" />
               <span>{submitting ? "Analyzing..." : "Run Query"}</span>
             </button>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-600">
+              <input
+                type="checkbox"
+                checked={enableLlmPhrasing}
+                onChange={(e) => setEnableLlmPhrasing(e.target.checked)}
+                disabled={submitting}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-brand-600"
+              />
+              <span>Use Gemini for natural-language phrasing (math stays deterministic)</span>
+            </label>
           </div>
           {validationError && (
             <p className="mt-2 text-xs font-medium text-red-600" role="alert">

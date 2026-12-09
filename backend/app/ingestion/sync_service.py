@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -13,7 +13,11 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.database.models import DailyProfit, SyncRun
-from app.database.repository import get_app_setting, get_dataset_completeness
+from app.database.repository import (
+    get_app_setting,
+    get_dataset_completeness,
+    get_dataset_year_coverage,
+)
 from app.database.session import db_transaction
 from app.ingestion.drive_client import (
     DriveAPIError,
@@ -91,7 +95,9 @@ def _synchronize_candidates(
     candidates: list[SyncCandidate],
     listing_complete: bool,
     listing_error: str | None,
-    expected_year: int,
+    expected_year: int | None,
+    allowed_years: Sequence[int] | None = None,
+    use_allowed_years: bool = False,
 ) -> SyncResponse:
     """Incrementally sync candidate Excel files into daily_profits inside a transaction."""
     started_at = datetime.now(timezone.utc)
@@ -160,7 +166,8 @@ def _synchronize_candidates(
                 file_name=candidate.file_name,
                 source_id=candidate.source_id,
                 mime_type=candidate.mime_type,
-                expected_year=expected_year,
+                expected_year=None if use_allowed_years else expected_year,
+                allowed_years=allowed_years if use_allowed_years else None,
             )
         except ExcelValidationError as exc:
             files_failed += 1
@@ -237,7 +244,9 @@ def _synchronize_candidates(
                 files_deleted += 1
         session.flush()
 
-    completeness = get_dataset_completeness(session, expected_year=expected_year)
+    latest_year, _ = get_dataset_year_coverage(session)
+    completeness_year = latest_year or expected_year or datetime.now(timezone.utc).year
+    completeness = get_dataset_completeness(session, expected_year=completeness_year)
 
     if fatal_api_error and not listing_complete:
         run_status = "failed" if (files_added + files_updated + files_unchanged) == 0 else "partial"
@@ -320,6 +329,8 @@ def sync_google_drive(
             listing_complete=list_result.listing_complete,
             listing_error=list_result.error,
             expected_year=cfg.expected_year,
+            allowed_years=cfg.allowed_years,
+            use_allowed_years=True,
         )
 
 
@@ -357,4 +368,6 @@ def sync_local_directory(
             listing_complete=True,
             listing_error=None,
             expected_year=cfg.expected_year,
+            allowed_years=cfg.allowed_years,
+            use_allowed_years=True,
         )

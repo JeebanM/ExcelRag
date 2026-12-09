@@ -83,6 +83,7 @@ def _log_stage(stage: str, request_id: str, **fields: Any) -> None:
 
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1000)
+    enable_llm_phrasing: bool = True
 
 
 class CalculationSummary(BaseModel):
@@ -473,10 +474,15 @@ def run_financial_query(
         }
     ]
 
-    # Check exact/semantic query cache (skipped when a test injects a custom llm_adapter? No, respects config!)
+    # Check exact/semantic query cache (keyed to phrasing mode as well)
+    cache_query_key = (
+        cleaned_query
+        if payload.enable_llm_phrasing
+        else f"{cleaned_query} [phrasing=off]"
+    )
     query_cache = get_query_cache()
     if llm_adapter is None:
-        cached_payload, hit_type = query_cache.lookup(cleaned_query, active_cfg)
+        cached_payload, hit_type = query_cache.lookup(cache_query_key, active_cfg)
         if cached_payload is not None:
             total_ms = _elapsed_ms(t_api_start)
             cached_payload["cache_hit"] = True
@@ -909,7 +915,7 @@ def run_financial_query(
             calc,
             settings=settings,
             policy=llm_policy,
-            enable_llm_phrasing=True,
+            enable_llm_phrasing=payload.enable_llm_phrasing,
         )
         if phrasing_usage is not None and usage.total_tokens == 0:
             usage = phrasing_usage
@@ -1046,6 +1052,6 @@ def run_financial_query(
     )
 
     if llm_adapter is None:
-        query_cache.store(cleaned_query, active_cfg, response_obj.model_dump(mode="json"))
+        query_cache.store(cache_query_key, active_cfg, response_obj.model_dump(mode="json"))
 
     return response_obj

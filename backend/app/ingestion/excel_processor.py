@@ -138,8 +138,12 @@ def _resolve_column(columns: Sequence[object], aliases: set[str], label: str) ->
     )
 
 
-def _parse_excel_date(raw_value: object, expected_year: int) -> date:
-    """Strictly parse a cell value into a calendar date within expected_year."""
+def _parse_excel_date(
+    raw_value: object,
+    expected_year: int | None = 2026,
+    allowed_years: Sequence[int] | None = None,
+) -> date:
+    """Strictly parse a cell value into a calendar date within allowed/expected years."""
     if raw_value is None or (isinstance(raw_value, float) and pd.isna(raw_value)) or pd.isna(raw_value):
         raise ExcelValidationError("Missing date value in Excel row.")
 
@@ -168,13 +172,20 @@ def _parse_excel_date(raw_value: object, expected_year: int) -> date:
     else:
         raise ExcelValidationError(f"Unsupported date cell type '{type(raw_value).__name__}'.")
 
-    start_bound = date(expected_year, 1, 1)
-    end_bound = date(expected_year, 12, 31)
-    if not (start_bound <= parsed <= end_bound):
-        raise ExcelValidationError(
-            f"Date {parsed.isoformat()} is outside the expected {expected_year} range "
-            f"({start_bound.isoformat()} to {end_bound.isoformat()})."
-        )
+    if allowed_years is not None:
+        allowed_set = {int(y) for y in allowed_years}
+        if parsed.year not in allowed_set:
+            raise ExcelValidationError(
+                f"Date {parsed.isoformat()} is outside allowed years {sorted(allowed_set)}."
+            )
+    elif expected_year is not None:
+        start_bound = date(expected_year, 1, 1)
+        end_bound = date(expected_year, 12, 31)
+        if not (start_bound <= parsed <= end_bound):
+            raise ExcelValidationError(
+                f"Date {parsed.isoformat()} is outside the expected {expected_year} range "
+                f"({start_bound.isoformat()} to {end_bound.isoformat()})."
+            )
     return parsed
 
 
@@ -205,8 +216,9 @@ def parse_excel_bytes(
     file_name: str,
     source_id: str | None = None,
     mime_type: str | None = None,
-    expected_year: int = 2026,
+    expected_year: int | None = 2026,
     strict_single_record: bool = True,
+    allowed_years: Sequence[int] | None = None,
 ) -> ExtractedDailyRecord:
     """Validate extension, MIME, and content bytes, and extract one daily profit record."""
     if not content:
@@ -234,7 +246,9 @@ def parse_excel_bytes(
     profit_col = _resolve_column(df.columns, PROFIT_COLUMN_ALIASES, "Profit")
 
     row = df.iloc[0]
-    parsed_date = _parse_excel_date(row[date_col], expected_year=expected_year)
+    parsed_date = _parse_excel_date(
+        row[date_col], expected_year=expected_year, allowed_years=allowed_years
+    )
     parsed_profit = _parse_excel_profit(row[profit_col])
 
     return ExtractedDailyRecord(
@@ -249,7 +263,8 @@ def parse_excel_file(
     file_path: Path | str,
     source_id: str | None = None,
     mime_type: str | None = None,
-    expected_year: int = 2026,
+    expected_year: int | None = 2026,
+    allowed_years: Sequence[int] | None = None,
 ) -> ExtractedDailyRecord:
     """Read an Excel file from disk and extract a validated daily profit record."""
     path = Path(file_path)
@@ -262,12 +277,14 @@ def parse_excel_file(
         source_id=source_id or str(path.resolve()),
         mime_type=mime_type,
         expected_year=expected_year,
+        allowed_years=allowed_years,
     )
 
 
 def process_excel_directory(
     directory: Path | str,
     expected_year: int = 2026,
+    allowed_years: Sequence[int] | None = None,
 ) -> IngestionSummary:
     """Scan a directory of .xlsx/.xls files, enforce unique dates across files, and summarize."""
     dir_path = Path(directory)
@@ -285,7 +302,11 @@ def process_excel_directory(
     for file_path in candidate_files:
         summary.files_scanned += 1
         try:
-            record = parse_excel_file(file_path, expected_year=expected_year)
+            record = parse_excel_file(
+                file_path,
+                expected_year=expected_year,
+                allowed_years=allowed_years,
+            )
         except ExcelValidationError as exc:
             summary.files_failed += 1
             summary.errors.append(

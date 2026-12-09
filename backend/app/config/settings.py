@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     )
 
     expected_year: int = Field(default=2026, alias="EXPECTED_YEAR")
+    allowed_years_raw: str = Field(default="", alias="ALLOWED_YEARS")
 
     google_auth_mode: str = Field(default="oauth", alias="GOOGLE_AUTH_MODE")
     google_service_account_file: str = Field(
@@ -111,6 +112,21 @@ class Settings(BaseSettings):
                 f"Allowed values: {sorted(VALID_GOOGLE_AUTH_MODES)}."
             )
         return normalized
+
+    @property
+    def allowed_years(self) -> list[int] | None:
+        """Parse ALLOWED_YEARS ('*' -> None unrestricted, comma list -> ints, blank -> [expected_year])."""
+        raw = self.allowed_years_raw.strip()
+        if not raw:
+            return [self.expected_year]
+        if raw in {"*", "all", "ANY", "any"}:
+            return None
+        years: list[int] = []
+        for token in raw.split(","):
+            cleaned = token.strip()
+            if cleaned.isdigit():
+                years.append(int(cleaned))
+        return sorted(set(years)) or [self.expected_year]
 
     @property
     def cors_origins(self) -> List[str]:

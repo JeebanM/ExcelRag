@@ -93,10 +93,10 @@ export function fetchIndexedRecords({
   return request(`/api/records?${params.toString()}`);
 }
 
-export function submitFinancialQuery(query) {
+export function submitFinancialQuery(query, enableLlmPhrasing = true) {
   return request("/api/query", {
     method: "POST",
-    body: JSON.stringify({ query }),
+    body: JSON.stringify({ query, enable_llm_phrasing: enableLlmPhrasing }),
   });
 }
 
