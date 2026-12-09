@@ -1,0 +1,168 @@
+"""PostgreSQL vector and chunk storage with atomic re-indexing."""
+
+from __future__ import annotations
+
+import time
+from pydantic import BaseModel
+from sqlalchemy import delete, select, update
+from sqlalchemy.orm import Session
+
+from app.config import Settings, get_settings
+from app.database.models import ChunkIndexState, DailyProfit, DocumentChunk
+from app.pipeline.config_schema import PipelineConfig
+from app.rag.chunker import ChunkSourceRow, chunk_excel_rows
+from app.rag.embeddings import embed_texts
+
+
+class ReindexResult(BaseModel):
+    """Outcome of atomic document chunking and embedding re-indexing."""
+
+    index_version: int
+    total_source_records: int
+    total_chunks: int
+    embedding_provider: str
+    embedding_model: str
+    embedding_dimensions: int
+    chunk_strategy: str
+    chunk_size: int
+    chunk_overlap: int
+    latency_ms: float
+
+
+def load_source_rows_from_db(session: Session) -> list[ChunkSourceRow]:
+    """Load normalized DailyProfit records chronologically for RAG chunking."""
+    rows = list(
+        session.scalars(select(DailyProfit).order_by(DailyProfit.date.asc())).all()
+    )
+    return [
+        ChunkSourceRow(
+            record_date=r.date,
+            profit=float(r.profit),
+            source_file_id=r.drive_file_id,
+            file_name=r.file_name,
+            source_type=r.source_type,
+            sheet_name="Sheet1",
+            row_number=2,
+        )
+        for r in rows
+    ]
+
+
+def reindex_all_documents(
+    session: Session,
+    config: PipelineConfig,
+    *,
+    settings: Settings | None = None,
+) -> ReindexResult:
+    """Chunk, embed, validate, and atomically swap active document chunks in PostgreSQL."""
+    t0 = time.perf_counter()
+    cfg = settings or get_settings()
+
+    source_rows = load_source_rows_from_db(session)
+    chunks = chunk_excel_rows(source_rows, config.chunking)
+    if len(chunks) > config.advanced.max_chunks_per_reindex:
+        chunks = chunks[: config.advanced.max_chunks_per_reindex]
+
+    if chunks:
+        embed_res = embed_texts(
+            [c.content for c in chunks],
+            config.embedding,
+            settings=cfg,
+        )
+        vectors = embed_res.vectors
+        actual_dims = embed_res.dimensions
+    else:
+        vectors = []
+        actual_dims = config.embedding.dimensions
+
+    if len(vectors) != len(chunks):
+        raise RuntimeError("Embedding count mismatch during re-indexing; preserving existing index.")
+
+    state = session.get(ChunkIndexState, 1)
+    next_version = (state.active_index_version + 1) if state is not None else 1
+
+    # Stage new chunks before touching existing active chunks; rollback preserves old index on error.
+    new_records: list[DocumentChunk] = []
+    for seq, (chunk, vec) in enumerate(zip(chunks, vectors)):
+        new_records.append(
+            DocumentChunk(
+                chunk_id=f"v{next_version}_{seq}_{chunk.chunk_id}",
+                source_file_id=chunk.source_file_id,
+                file_name=chunk.file_name,
+                sheet_name=chunk.sheet_name,
+                row_number=chunk.row_number,
+                record_date=chunk.record_date,
+                content=chunk.content,
+                token_count=chunk.token_count,
+                metadata_json=chunk.metadata,
+                embedding_json=vec,
+                embedding_model=config.embedding.model,
+                embedding_dimensions=actual_dims,
+                chunk_strategy=config.chunking.strategy,
+                chunk_size=config.chunking.chunk_size,
+                chunk_overlap=config.chunking.chunk_overlap,
+                index_version=next_version,
+                is_active=True,
+            )
+        )
+
+    # Atomic swap inside transaction: deactivate/remove prior versions and persist new active state
+    session.execute(update(DocumentChunk).values(is_active=False))
+    if new_records:
+        session.add_all(new_records)
+    session.flush()
+
+    # Prune older inactive versions so table stays compact once new index validated & flushed
+    session.execute(
+        delete(DocumentChunk).where(DocumentChunk.index_version < next_version)
+    )
+
+    if state is None:
+        state = ChunkIndexState(
+            id=1,
+            active_index_version=next_version,
+            embedding_provider=config.embedding.provider,
+            embedding_model=config.embedding.model,
+            embedding_dimensions=actual_dims,
+            chunk_strategy=config.chunking.strategy,
+            chunk_size=config.chunking.chunk_size,
+            chunk_overlap=config.chunking.chunk_overlap,
+            total_chunks=len(new_records),
+        )
+        session.add(state)
+    else:
+        state.active_index_version = next_version
+        state.embedding_provider = config.embedding.provider
+        state.embedding_model = config.embedding.model
+        state.embedding_dimensions = actual_dims
+        state.chunk_strategy = config.chunking.strategy
+        state.chunk_size = config.chunking.chunk_size
+        state.chunk_overlap = config.chunking.chunk_overlap
+        state.total_chunks = len(new_records)
+
+    session.commit()
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return ReindexResult(
+        index_version=next_version,
+        total_source_records=len(source_rows),
+        total_chunks=len(new_records),
+        embedding_provider=config.embedding.provider,
+        embedding_model=config.embedding.model,
+        embedding_dimensions=actual_dims,
+        chunk_strategy=config.chunking.strategy,
+        chunk_size=config.chunking.chunk_size,
+        chunk_overlap=config.chunking.chunk_overlap,
+        latency_ms=elapsed_ms,
+    )
+
+
+def get_active_chunks(session: Session) -> list[DocumentChunk]:
+    """Load all active indexed chunks from PostgreSQL."""
+    return list(
+        session.scalars(
+            select(DocumentChunk)
+            .where(DocumentChunk.is_active.is_(True))
+            .order_by(DocumentChunk.id.asc())
+        ).all()
+    )

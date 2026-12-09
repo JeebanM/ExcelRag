@@ -1,0 +1,70 @@
+"""Database repository helpers for daily_profits, sync_runs, and app_settings."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from decimal import Decimal
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.database.models import AppSetting, DailyProfit, SyncRun
+from app.ingestion.excel_processor import DatasetCompleteness, compute_year_completeness
+
+
+def get_dataset_completeness(
+    session: Session, expected_year: int = 2026
+) -> DatasetCompleteness:
+    """Compute standardized 2026 completeness status from indexed daily_profits dates."""
+    stmt = select(DailyProfit.date).order_by(DailyProfit.date.asc())
+    present_dates = list(session.scalars(stmt).all())
+    return compute_year_completeness(present_dates, expected_year=expected_year)
+
+
+def list_daily_profits(
+    session: Session,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[DailyProfit], int]:
+    """Return paginated indexed daily_profits ordered chronologically."""
+    stmt = select(DailyProfit)
+    count_stmt = select(func.count(DailyProfit.id))
+
+    if start_date is not None:
+        stmt = stmt.where(DailyProfit.date >= start_date)
+        count_stmt = count_stmt.where(DailyProfit.date >= start_date)
+    if end_date is not None:
+        stmt = stmt.where(DailyProfit.date <= end_date)
+        count_stmt = count_stmt.where(DailyProfit.date <= end_date)
+
+    total = session.scalar(count_stmt) or 0
+    rows = list(
+        session.scalars(
+            stmt.order_by(DailyProfit.date.asc()).offset(offset).limit(limit)
+        ).all()
+    )
+    return rows, int(total)
+
+
+def get_latest_sync_run(session: Session) -> SyncRun | None:
+    """Return the most recent synchronization run record."""
+    stmt = select(SyncRun).order_by(SyncRun.id.desc()).limit(1)
+    return session.scalar(stmt)
+
+
+def get_app_setting(session: Session, key: str) -> str | None:
+    """Read a persistent runtime setting value."""
+    row = session.get(AppSetting, key)
+    return row.value if row else None
+
+
+def set_app_setting(session: Session, key: str, value: str) -> None:
+    """Upsert a persistent runtime setting value."""
+    row = session.get(AppSetting, key)
+    if row is None:
+        session.add(AppSetting(key=key, value=value))
+    else:
+        row.value = value
+        row.updated_at = datetime.now(timezone.utc)

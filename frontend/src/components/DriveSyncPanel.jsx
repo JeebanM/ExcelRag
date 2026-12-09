@@ -1,0 +1,520 @@
+import { useEffect, useState } from "react";
+import {
+  Cloud,
+  FolderSync,
+  FilePlus2,
+  AlertCircle,
+  CheckCircle2,
+  ShieldAlert,
+  Save,
+  HardDrive,
+  LogIn,
+  LogOut,
+  UserCheck,
+} from "lucide-react";
+import StatusBadge from "./StatusBadge.jsx";
+import { CardSkeleton } from "./SkeletonLoader.jsx";
+import {
+  disconnectDriveOAuth,
+  fetchOAuthLoginUrl,
+  generateSampleFiles,
+  saveDriveFolderConfig,
+  syncGoogleDrive,
+  syncLocalDirectory,
+} from "../services/api.js";
+import { formatDateTime } from "../utils/formatters.js";
+
+export default function DriveSyncPanel({
+  driveStatus,
+  ingestionStatus,
+  loading,
+  onSyncCompleted,
+  addToast,
+}) {
+  const [folderId, setFolderId] = useState(driveStatus?.folder_id || "");
+  const [folderError, setFolderError] = useState("");
+  const [savingFolder, setSavingFolder] = useState(false);
+  const [connectingOAuth, setConnectingOAuth] = useState(false);
+  const [disconnectingOAuth, setDisconnectingOAuth] = useState(false);
+  const [syncingDrive, setSyncingDrive] = useState(false);
+  const [generatingSample, setGeneratingSample] = useState(false);
+  const [syncingLocal, setSyncingLocal] = useState(false);
+  const [lastSyncResult, setLastSyncResult] = useState(null);
+
+  useEffect(() => {
+    if (driveStatus?.folder_id) {
+      setFolderId(driveStatus.folder_id);
+    }
+  }, [driveStatus?.folder_id]);
+
+  async function handleConnectGoogleDrive() {
+    setConnectingOAuth(true);
+    try {
+      const res = await fetchOAuthLoginUrl();
+      window.location.assign(res.authorization_url);
+    } catch (err) {
+      setConnectingOAuth(false);
+      addToast({
+        type: "error",
+        title: "Unable to start Google Drive OAuth",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Verify OAuth client configuration on the backend.",
+      });
+    }
+  }
+
+  async function handleDisconnectOAuth() {
+    setDisconnectingOAuth(true);
+    try {
+      const res = await disconnectDriveOAuth();
+      addToast({
+        type: "info",
+        title: "Google Drive disconnected",
+        message: res.detail,
+      });
+      await onSyncCompleted();
+    } catch (err) {
+      addToast({
+        type: "error",
+        title: "Disconnect failed",
+        message: err instanceof Error ? err.message : "Failed to disconnect OAuth token.",
+      });
+    } finally {
+      setDisconnectingOAuth(false);
+    }
+  }
+
+  async function handleSaveFolder(e) {
+    e.preventDefault();
+    const cleaned = folderId.trim();
+    if (!cleaned) {
+      setFolderError("Enter a valid Google Drive Folder ID.");
+      return;
+    }
+    setFolderError("");
+    setSavingFolder(true);
+    try {
+      const updated = await saveDriveFolderConfig(cleaned);
+      addToast({
+        type: updated.connected ? "success" : "warning",
+        title: "Drive folder saved",
+        message: updated.detail,
+      });
+      await onSyncCompleted();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save folder ID.";
+      setFolderError(msg);
+      addToast({ type: "error", title: "Configuration error", message: msg });
+    } finally {
+      setSavingFolder(false);
+    }
+  }
+
+  async function handleDriveSync() {
+    setSyncingDrive(true);
+    try {
+      const res = await syncGoogleDrive();
+      setLastSyncResult(res);
+      addToast({
+        type: res.files_failed > 0 ? "warning" : "success",
+        title: `Google Drive sync ${res.status}`,
+        message: `Discovered ${res.files_listed} file(s): added ${res.files_added}, updated ${res.files_updated}, unchanged ${res.files_unchanged}, deleted ${res.files_deleted}.`,
+      });
+      await onSyncCompleted();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Google Drive sync failed.";
+      addToast({ type: "error", title: "Drive sync failed", message: msg });
+    } finally {
+      setSyncingDrive(false);
+    }
+  }
+
+  async function handleGenerateSamples() {
+    setGeneratingSample(true);
+    try {
+      const res = await generateSampleFiles();
+      addToast({
+        type: "success",
+        title: "Sample Excel files ready",
+        message: `Generated ${res.files_created} .xlsx files for FY ${res.year} (expected sum Rs. ${res.expected_total_profit}).`,
+      });
+      await onSyncCompleted();
+    } catch (err) {
+      addToast({
+        type: "error",
+        title: "Generation failed",
+        message: err instanceof Error ? err.message : "Unable to generate files.",
+      });
+    } finally {
+      setGeneratingSample(false);
+    }
+  }
+
+  async function handleLocalSync() {
+    setSyncingLocal(true);
+    try {
+      const res = await syncLocalDirectory();
+      setLastSyncResult(res);
+      addToast({
+        type: res.files_failed > 0 ? "warning" : "success",
+        title: `Local sync ${res.status}`,
+        message: `Added ${res.files_added}, updated ${res.files_updated}, unchanged ${res.files_unchanged}, deleted ${res.files_deleted}.`,
+      });
+      await onSyncCompleted();
+    } catch (err) {
+      addToast({
+        type: "error",
+        title: "Local sync failed",
+        message: err instanceof Error ? err.message : "Unable to synchronize local files.",
+      });
+    } finally {
+      setSyncingLocal(false);
+    }
+  }
+
+  if (loading && !driveStatus && !ingestionStatus) {
+    return (
+      <div className="grid gap-6 lg:grid-cols-2">
+        <CardSkeleton rows={5} />
+        <CardSkeleton rows={5} />
+      </div>
+    );
+  }
+
+  const completeness = ingestionStatus?.completeness;
+  const latestRun = ingestionStatus?.latest_run;
+  const driveConnected = Boolean(driveStatus?.connected);
+  const oauthAuthorized = Boolean(driveStatus?.oauth_authorized);
+  const authMode = driveStatus?.auth_mode || "oauth";
+  const isOAuthMode = authMode === "oauth";
+
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-6 lg:grid-cols-2">
+        {/* Google Drive OAuth & Folder Config */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-700">
+                <Cloud className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Google Drive Connection
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Auth mode: <span className="font-mono font-medium">{authMode}</span> (backend-only tokens)
+                </p>
+              </div>
+            </div>
+            <StatusBadge
+              tone={
+                driveConnected
+                  ? "success"
+                  : oauthAuthorized
+                  ? "warning"
+                  : authMode === "local"
+                  ? "neutral"
+                  : "warning"
+              }
+            >
+              {driveConnected
+                ? "Connected"
+                : oauthAuthorized
+                ? "Folder Required"
+                : authMode === "local"
+                ? "Local Mode"
+                : driveStatus?.client_secrets_configured
+                ? "Not Authorized"
+                : "Setup Needed"}
+            </StatusBadge>
+          </div>
+
+          <div
+            className={`mt-4 flex items-start gap-2.5 rounded-lg border p-3 text-xs ${
+              driveConnected
+                ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                : "border-slate-200 bg-slate-50 text-slate-700"
+            }`}
+          >
+            {driveConnected ? (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+            ) : (
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            )}
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <p className="font-medium">
+                {driveConnected
+                  ? `Connected to folder "${driveStatus.folder_name || driveStatus.folder_id}"`
+                  : driveStatus?.detail || "Google Drive status unavailable."}
+              </p>
+              {driveStatus?.connected_account && (
+                <p className="inline-flex items-center gap-1.5 font-medium text-slate-800">
+                  <UserCheck className="h-3.5 w-3.5 text-emerald-600" />
+                  <span>Account: {driveStatus.connected_account}</span>
+                </p>
+              )}
+              {isOAuthMode && !driveStatus?.client_secrets_configured && (
+                <p className="text-slate-500">
+                  Place your Google OAuth Web Client JSON at{" "}
+                  <code className="font-mono">backend/credentials/oauth-client.json</code> to enable sign-in.
+                </p>
+              )}
+            </div>
+          </div>
+
+          {isOAuthMode && (
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleConnectGoogleDrive}
+                disabled={connectingOAuth}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-brand-700 disabled:opacity-60"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                <span>
+                  {connectingOAuth
+                    ? "Redirecting to Google..."
+                    : oauthAuthorized
+                    ? "Reconnect Google Drive"
+                    : "Connect Google Drive"}
+                </span>
+              </button>
+
+              {oauthAuthorized && (
+                <button
+                  type="button"
+                  onClick={handleDisconnectOAuth}
+                  disabled={disconnectingOAuth}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>{disconnectingOAuth ? "Disconnecting..." : "Disconnect"}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <form onSubmit={handleSaveFolder} className="mt-4 space-y-3" noValidate>
+            <div>
+              <label
+                htmlFor="drive-folder-id"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Google Drive Folder ID
+              </label>
+              <div className="mt-1.5 flex gap-2">
+                <input
+                  id="drive-folder-id"
+                  type="text"
+                  value={folderId}
+                  onChange={(e) => {
+                    setFolderId(e.target.value);
+                    if (folderError) setFolderError("");
+                  }}
+                  placeholder="e.g., 1AbCDeFgHiJkLmNoPqRsTuVwXyZ"
+                  className="flex-1 rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-brand-600 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                />
+                <button
+                  type="submit"
+                  disabled={savingFolder}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{savingFolder ? "Saving..." : "Save"}</span>
+                </button>
+              </div>
+              {folderError && (
+                <p className="mt-1.5 text-xs text-red-600" role="alert">
+                  {folderError}
+                </p>
+              )}
+            </div>
+          </form>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4">
+            <p className="text-xs text-slate-500">
+              Incremental sync skips unchanged files; deletions require complete listing.
+            </p>
+            <button
+              type="button"
+              onClick={handleDriveSync}
+              disabled={syncingDrive || authMode === "local"}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <FolderSync className={`h-3.5 w-3.5 ${syncingDrive ? "animate-spin" : ""}`} />
+              <span>{syncingDrive ? "Syncing Drive..." : "Sync Google Drive"}</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Local Ingestion & Sample Dataset */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-700">
+                <HardDrive className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Local Excel Pipeline &amp; 2026 Dataset
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Supports .xlsx (OpenPyXL) and .xls (xlrd) with 3-layer validation
+                </p>
+              </div>
+            </div>
+            <StatusBadge tone={completeness?.is_complete_2026 ? "success" : "warning"}>
+              {completeness
+                ? `${completeness.indexed_unique_dates}/${completeness.expected_dates} Indexed`
+                : "0/365 Indexed"}
+            </StatusBadge>
+          </div>
+
+          <div className="mt-4 grid grid-cols-3 gap-3">
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+              <p className="text-[11px] font-medium text-slate-500">Expected Days</p>
+              <p className="mt-0.5 text-lg font-semibold text-slate-900 tabular-nums">
+                {completeness?.expected_dates ?? 365}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+              <p className="text-[11px] font-medium text-slate-500">Unique Dates</p>
+              <p className="mt-0.5 text-lg font-semibold text-slate-900 tabular-nums">
+                {completeness?.indexed_unique_dates ?? 0}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+              <p className="text-[11px] font-medium text-slate-500">Missing 2026</p>
+              <p className="mt-0.5 text-lg font-semibold text-slate-900 tabular-nums">
+                {completeness?.missing_dates_2026?.length ?? 365}
+              </p>
+            </div>
+          </div>
+
+          <p className="mt-4 text-xs leading-relaxed text-slate-600">
+            Generate 365 sequential 2026 daily profit <code className="font-mono">.xlsx</code> files
+            (Rs. 1 to Rs. 365, total Rs. 66,795) and synchronize them into PostgreSQL with unique date
+            indexing.
+          </p>
+
+          <div className="mt-4 flex flex-wrap items-center gap-2.5 border-t border-slate-100 pt-4">
+            <button
+              type="button"
+              onClick={handleGenerateSamples}
+              disabled={generatingSample || syncingLocal}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              <FilePlus2 className="h-3.5 w-3.5" />
+              <span>
+                {generatingSample ? "Generating 365 Files..." : "Generate 365 Sample Files"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLocalSync}
+              disabled={syncingLocal || generatingSample}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              <FolderSync className={`h-3.5 w-3.5 ${syncingLocal ? "animate-spin" : ""}`} />
+              <span>{syncingLocal ? "Syncing Local..." : "Sync Local Directory"}</span>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* Latest Sync Run Audit */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Latest Synchronization Run
+            </h3>
+            <p className="text-xs text-slate-500">
+              Audit trail for Excel files discovered, added, updated, unchanged, deleted, and rejected
+            </p>
+          </div>
+          {latestRun && (
+            <StatusBadge
+              tone={
+                latestRun.status === "completed"
+                  ? "success"
+                  : latestRun.status === "partial"
+                  ? "warning"
+                  : "error"
+              }
+            >
+              {latestRun.status}
+            </StatusBadge>
+          )}
+        </div>
+
+        {!latestRun ? (
+          <p className="py-6 text-center text-xs text-slate-500">
+            No synchronization runs have been executed yet.
+          </p>
+        ) : (
+          <div className="mt-4 space-y-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-6">
+              <StatCell label="Source" value={latestRun.source_type} />
+              <StatCell label="Excel Discovered" value={latestRun.files_listed} />
+              <StatCell label="Added" value={latestRun.files_added} />
+              <StatCell label="Updated" value={latestRun.files_updated} />
+              <StatCell label="Unchanged" value={latestRun.files_unchanged} />
+              <StatCell label="Failed" value={latestRun.files_failed} />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+              <span>
+                Listing complete:{" "}
+                <strong className="text-slate-800">
+                  {latestRun.listing_complete ? "Yes (safe deletions enabled)" : "No (deletions blocked)"}
+                </strong>
+              </span>
+              <span>Completed: {formatDateTime(latestRun.completed_at)}</span>
+            </div>
+
+            {latestRun.error_summary && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <span>{latestRun.error_summary}</span>
+              </div>
+            )}
+
+            {lastSyncResult?.errors?.length > 0 && (
+              <div className="rounded-lg border border-slate-200">
+                <div className="border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700">
+                  Rejected Files ({lastSyncResult.errors.length})
+                </div>
+                <ul className="divide-y divide-slate-100 text-xs">
+                  {lastSyncResult.errors.map((err, idx) => (
+                    <li key={idx} className="px-3 py-2">
+                      <span className="font-mono font-medium text-slate-900">
+                        {err.file_name}
+                      </span>
+                      <span className="text-slate-500"> — {err.reason}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function StatCell({ label, value }) {
+  return (
+    <div className="rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2">
+      <p className="text-[11px] text-slate-500">{label}</p>
+      <p className="mt-0.5 text-sm font-semibold text-slate-900 tabular-nums">
+        {value}
+      </p>
+    </div>
+  );
+}
