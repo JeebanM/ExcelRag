@@ -16,8 +16,12 @@ from pydantic import BaseModel
 from app.config import Settings, get_settings
 from app.ingestion.drive_auth import (
     DRIVE_SCOPES,
+    GOOGLE_SCOPES,
     DriveAuthProvider,
+    DriveAuthorizationRevokedError,
     DriveConfigurationError,
+    DriveScopeMismatchError,
+    DriveTokenExpiredError,
     build_auth_provider,
     has_drive_write_scope,
 )
@@ -95,6 +99,9 @@ class DriveStatus(BaseModel):
     has_write_scope: bool = False
     reauthorization_required: bool = False
     reauthorization_reason: str | None = None
+    connection_state: str = "not_connected"
+    granted_scopes: list[str] = []
+    canonical_scopes: list[str] = list(GOOGLE_SCOPES)
     detail: str
 
 
@@ -205,12 +212,15 @@ class GoogleDriveClient:
                 client_secrets_configured=False,
                 auth_mode=mode,
                 folder_id=effective_folder,
+                connection_state="not_connected",
+                granted_scopes=[],
+                canonical_scopes=list(GOOGLE_SCOPES),
                 detail="Running in local Excel directory mode (GOOGLE_AUTH_MODE=local).",
             )
 
         try:
             service = self._build_service()
-        except DriveConfigurationError as exc:
+        except DriveAuthorizationRevokedError as exc:
             return DriveStatus(
                 configured=has_secrets,
                 connected=False,
@@ -218,6 +228,79 @@ class GoogleDriveClient:
                 client_secrets_configured=has_secrets,
                 auth_mode=mode,
                 folder_id=effective_folder,
+                reauthorization_required=True,
+                reauthorization_reason=str(exc),
+                connection_state="authorization_revoked",
+                granted_scopes=(
+                    self.auth_provider.get_granted_scopes()
+                    if hasattr(self.auth_provider, "get_granted_scopes")
+                    else []
+                ),
+                canonical_scopes=list(GOOGLE_SCOPES),
+                detail=str(exc),
+            )
+        except DriveTokenExpiredError as exc:
+            return DriveStatus(
+                configured=has_secrets,
+                connected=False,
+                oauth_authorized=False,
+                client_secrets_configured=has_secrets,
+                auth_mode=mode,
+                folder_id=effective_folder,
+                reauthorization_required=True,
+                reauthorization_reason=str(exc),
+                connection_state="token_expired",
+                granted_scopes=(
+                    self.auth_provider.get_granted_scopes()
+                    if hasattr(self.auth_provider, "get_granted_scopes")
+                    else []
+                ),
+                canonical_scopes=list(GOOGLE_SCOPES),
+                detail=str(exc),
+            )
+        except DriveScopeMismatchError as exc:
+            return DriveStatus(
+                configured=has_secrets,
+                connected=False,
+                oauth_authorized=False,
+                client_secrets_configured=has_secrets,
+                auth_mode=mode,
+                folder_id=effective_folder,
+                reauthorization_required=True,
+                reauthorization_reason=str(exc),
+                connection_state="authorization_required",
+                granted_scopes=(
+                    self.auth_provider.get_granted_scopes()
+                    if hasattr(self.auth_provider, "get_granted_scopes")
+                    else []
+                ),
+                canonical_scopes=list(GOOGLE_SCOPES),
+                detail=str(exc),
+            )
+        except DriveConfigurationError as exc:
+            detail_lower = str(exc).lower()
+            if "not connected" in detail_lower:
+                conn_state = "not_connected" if has_secrets else "authorization_required"
+            elif "could not be read" in detail_lower or "invalid" in detail_lower:
+                conn_state = "connection_failed"
+            else:
+                conn_state = "authorization_required"
+            return DriveStatus(
+                configured=has_secrets,
+                connected=False,
+                oauth_authorized=False,
+                client_secrets_configured=has_secrets,
+                auth_mode=mode,
+                folder_id=effective_folder,
+                reauthorization_required=conn_state in {"authorization_required", "connection_failed"},
+                reauthorization_reason=str(exc) if conn_state != "not_connected" else None,
+                connection_state=conn_state,
+                granted_scopes=(
+                    self.auth_provider.get_granted_scopes()
+                    if hasattr(self.auth_provider, "get_granted_scopes")
+                    else []
+                ),
+                canonical_scopes=list(GOOGLE_SCOPES),
                 detail=str(exc),
             )
         except Exception as exc:
@@ -228,18 +311,30 @@ class GoogleDriveClient:
                 client_secrets_configured=has_secrets,
                 auth_mode=mode,
                 folder_id=effective_folder,
+                connection_state="connection_failed",
+                canonical_scopes=list(GOOGLE_SCOPES),
                 detail=f"Failed to load Google credentials: {exc}",
             )
 
         connected_account = self._fetch_connected_account(service)
+        granted_scopes = (
+            self.auth_provider.get_granted_scopes()
+            if hasattr(self.auth_provider, "get_granted_scopes")
+            else []
+        )
         write_ok = (
             self.auth_provider.has_write_scope()
             if hasattr(self.auth_provider, "has_write_scope")
             else False
         )
-        reauth_needed = mode == "oauth" and not write_ok
+        scopes_ok = (
+            self.auth_provider.has_compatible_scopes()
+            if hasattr(self.auth_provider, "has_compatible_scopes")
+            else write_ok
+        )
+        reauth_needed = mode == "oauth" and (not write_ok or not scopes_ok)
         reauth_reason = (
-            "Existing OAuth token has read-only scope. Click 'Reconnect Google Drive' to grant "
+            "Existing OAuth token has outdated or read-only scope. Click 'Reconnect Google Drive' to grant "
             "https://www.googleapis.com/auth/drive permissions for uploads and migration."
             if reauth_needed
             else None
@@ -257,6 +352,9 @@ class GoogleDriveClient:
                 has_write_scope=write_ok,
                 reauthorization_required=reauth_needed,
                 reauthorization_reason=reauth_reason,
+                connection_state="authorization_required",
+                granted_scopes=granted_scopes,
+                canonical_scopes=list(GOOGLE_SCOPES),
                 detail=(
                     "Google Drive account authorized, but GOOGLE_DRIVE_FOLDER_ID is not set."
                 ),
@@ -284,6 +382,9 @@ class GoogleDriveClient:
                 has_write_scope=write_ok,
                 reauthorization_required=reauth_needed,
                 reauthorization_reason=reauth_reason,
+                connection_state="connection_failed",
+                granted_scopes=granted_scopes,
+                canonical_scopes=list(GOOGLE_SCOPES),
                 detail=str(exc),
             )
 
@@ -299,6 +400,9 @@ class GoogleDriveClient:
             has_write_scope=write_ok,
             reauthorization_required=reauth_needed,
             reauthorization_reason=reauth_reason,
+            connection_state="authorization_required" if reauth_needed else "connected",
+            granted_scopes=granted_scopes,
+            canonical_scopes=list(GOOGLE_SCOPES),
             detail="Connected to Google Drive folder.",
         )
 
@@ -470,11 +574,15 @@ class GoogleDriveClient:
 
         resolved_mime = mime_type
         if not resolved_mime:
-            resolved_mime = (
-                "application/vnd.ms-excel"
-                if file_name.lower().endswith(".xls")
-                else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
+            lower_name = file_name.lower()
+            if lower_name.endswith(".xls"):
+                resolved_mime = "application/vnd.ms-excel"
+            elif lower_name.endswith(".xlsm"):
+                resolved_mime = "application/vnd.ms-excel.sheet.macroEnabled.12"
+            else:
+                resolved_mime = (
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
 
         media = MediaIoBaseUpload(
             io.BytesIO(content),

@@ -13,6 +13,8 @@ frontend/dist/
 .env
 credentials/
 backend/credentials/
+*oauth_token*
+*.bak.*
 *.json
 !frontend/package.json
 !frontend/package-lock.json

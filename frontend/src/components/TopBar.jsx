@@ -79,6 +79,9 @@ export default function TopBar({
             tone={
               driveConnected
                 ? "success"
+                : driveStatus?.connection_state === "authorization_revoked" ||
+                  driveStatus?.connection_state === "connection_failed"
+                ? "error"
                 : driveAuthorized
                 ? "warning"
                 : driveMode === "local"
@@ -92,6 +95,12 @@ export default function TopBar({
               <HardDrive className="h-3 w-3" />
               {driveConnected
                 ? "Drive Connected"
+                : driveStatus?.connection_state === "authorization_revoked"
+                ? "Drive: Revoked"
+                : driveStatus?.connection_state === "token_expired"
+                ? "Drive: Expired"
+                : driveStatus?.connection_state === "connection_failed"
+                ? "Drive: Error"
                 : driveAuthorized
                 ? "Drive: Folder Needed"
                 : driveMode === "local"

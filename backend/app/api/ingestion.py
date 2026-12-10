@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
+from app.config import build_google_oauth_config, get_settings
 from app.database.models import DriveFile, FileIngestionLog
 from app.database.repository import (
     get_dataset_completeness,
@@ -173,7 +173,7 @@ def drive_oauth_login(
     redirect: bool = Query(default=True),
     provider: OAuthDriveAuthProvider = Depends(get_oauth_provider),
 ):
-    """Initiate Google OAuth 2.0 Authorization Code Flow for read-only Drive access."""
+    """Initiate Google OAuth 2.0 Authorization Code Flow using centralized canonical scopes."""
     settings = get_settings()
     if settings.google_auth_mode != "oauth":
         raise HTTPException(
@@ -203,7 +203,10 @@ def drive_oauth_callback(
 ):
     """Handle Google OAuth callback, validate CSRF state, and persist backend tokens."""
     settings = get_settings()
-    frontend_base = settings.frontend_url.rstrip("/")
+    try:
+        frontend_base = build_google_oauth_config(settings).frontend_url
+    except ValueError:
+        frontend_base = settings.frontend_url.rstrip("/")
     wants_html = "text/html" in request.headers.get("accept", "").lower()
 
     def _error_response(message: str):
@@ -215,6 +218,10 @@ def drive_oauth_callback(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
 
     if error:
+        if error.strip().lower() == "access_denied":
+            return _error_response(
+                "Google Drive authorization was cancelled or denied by the user (access_denied)."
+            )
         return _error_response(f"Google OAuth authorization denied: {error}")
 
     if not code or not code.strip():
@@ -381,7 +388,7 @@ def list_registered_drive_files(
             for p in local_dir.iterdir()
             if p.is_file()
             and not p.name.startswith("~$")
-            and p.suffix.lower() in {".xlsx", ".xls"}
+            and p.suffix.lower() in {".xlsx", ".xls", ".xlsm"}
         )
 
     return DriveFilesListResponse(

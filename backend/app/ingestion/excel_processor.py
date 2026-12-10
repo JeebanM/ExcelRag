@@ -15,11 +15,18 @@ from pydantic import BaseModel
 
 SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".xlsx": "openpyxl",
+    ".xlsm": "openpyxl",
     ".xls": "xlrd",
 }
 
 EXPECTED_MIMES_BY_EXT: dict[str, set[str]] = {
     ".xlsx": {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/octet-stream",
+        "application/zip",
+    },
+    ".xlsm": {
+        "application/vnd.ms-excel.sheet.macroenabled.12",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "application/octet-stream",
         "application/zip",
@@ -133,7 +140,7 @@ def validate_extension_and_mime(
     if ext not in SUPPORTED_EXTENSIONS:
         raise ExcelValidationError(
             f"Unsupported file extension '{ext or 'none'}' for '{file_name}'. "
-            "Only .xlsx and .xls files are supported."
+            "Only .xlsx, .xlsm, and .xls files are supported."
         )
 
     if mime_type is not None:

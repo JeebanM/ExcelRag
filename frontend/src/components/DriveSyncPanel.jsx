@@ -76,7 +76,7 @@ export default function DriveSyncPanel({
 
   useEffect(() => {
     loadDriveRegistry();
-  }, [loadDriveRegistry]);
+  }, [loadDriveRegistry, driveStatus?.connected, driveStatus?.oauth_authorized, driveStatus?.connection_state]);
 
   useEffect(() => {
     if (driveStatus?.folder_id) {
@@ -326,6 +326,35 @@ export default function DriveSyncPanel({
   const isOAuthMode = authMode === "oauth";
   const hasWriteScope = Boolean(driveStatus?.has_write_scope);
   const reauthRequired = Boolean(driveStatus?.reauthorization_required);
+  const rawConnState = driveStatus?.connection_state || (
+    driveConnected
+      ? "connected"
+      : oauthAuthorized
+      ? "authorization_required"
+      : "not_connected"
+  );
+  const effectiveConnState = connectingOAuth ? "connecting" : rawConnState;
+
+  const CONNECTION_BADGE = {
+    connecting: { label: "Connecting", tone: "info" },
+    connected: { label: "Connected", tone: "success" },
+    authorization_required: { label: "Authorization Required", tone: "warning" },
+    token_expired: { label: "Token Expired", tone: "warning" },
+    authorization_revoked: { label: "Authorization Revoked", tone: "error" },
+    connection_failed: { label: "Connection Failed", tone: "error" },
+    not_connected: { label: authMode === "local" ? "Local Mode" : "Not Connected", tone: "neutral" },
+  };
+  const badgeInfo = CONNECTION_BADGE[effectiveConnState] || CONNECTION_BADGE.not_connected;
+  const needsReconnect =
+    oauthAuthorized ||
+    reauthRequired ||
+    ["authorization_required", "token_expired", "authorization_revoked", "connection_failed"].includes(
+      effectiveConnState
+    );
+  const canSyncDrive =
+    authMode !== "local" &&
+    (!isOAuthMode || (oauthAuthorized && !reauthRequired && hasWriteScope)) &&
+    Boolean((driveStatus?.folder_id || folderId || "").trim());
 
   const registryFiles = driveFilesData?.files || [];
   const filteredRegistryFiles = registryFiles.filter((f) => {
@@ -354,46 +383,32 @@ export default function DriveSyncPanel({
                 </p>
               </div>
             </div>
-            <StatusBadge
-              tone={
-                driveConnected
-                  ? "success"
-                  : oauthAuthorized
-                  ? "warning"
-                  : authMode === "local"
-                  ? "neutral"
-                  : "warning"
-              }
-            >
-              {driveConnected
-                ? "Connected"
-                : oauthAuthorized
-                ? "Folder Required"
-                : authMode === "local"
-                ? "Local Mode"
-                : driveStatus?.client_secrets_configured
-                ? "Not Authorized"
-                : "Setup Needed"}
-            </StatusBadge>
+            <StatusBadge tone={badgeInfo.tone}>{badgeInfo.label}</StatusBadge>
           </div>
 
           <div
             className={`mt-4 flex items-start gap-2.5 rounded-lg border p-3 text-xs ${
-              driveConnected
+              effectiveConnState === "connected"
                 ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                : effectiveConnState === "authorization_revoked" || effectiveConnState === "connection_failed"
+                ? "border-red-200 bg-red-50 text-red-900"
+                : effectiveConnState === "token_expired" || effectiveConnState === "authorization_required"
+                ? "border-amber-200 bg-amber-50 text-amber-900"
                 : "border-slate-200 bg-slate-50 text-slate-700"
             }`}
           >
-            {driveConnected ? (
+            {effectiveConnState === "connected" ? (
               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+            ) : effectiveConnState === "authorization_revoked" || effectiveConnState === "connection_failed" ? (
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
             ) : (
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
             )}
             <div className="min-w-0 flex-1 space-y-1.5">
               <p className="font-medium">
-                {driveConnected
+                {effectiveConnState === "connected"
                   ? `Connected to folder "${driveStatus.folder_name || driveStatus.folder_id}"`
-                  : driveStatus?.detail || "Google Drive status unavailable."}
+                  : driveStatus?.detail || "Google Drive is not connected yet."}
               </p>
               {driveStatus?.connected_account && (
                 <p className="inline-flex items-center gap-1.5 font-medium text-slate-800">
@@ -401,8 +416,14 @@ export default function DriveSyncPanel({
                   <span>Account: {driveStatus.connected_account}</span>
                 </p>
               )}
+              {driveStatus?.granted_scopes?.length > 0 && (
+                <p className="text-[11px] text-slate-600">
+                  Granted scopes:{" "}
+                  <span className="font-mono">{driveStatus.granted_scopes.join(", ")}</span>
+                </p>
+              )}
               {isOAuthMode && !driveStatus?.client_secrets_configured && (
-                <p className="text-slate-500">
+                <p className="text-slate-600">
                   Place your Google OAuth Web Client JSON at{" "}
                   <code className="font-mono">backend/credentials/oauth-client.json</code> to enable sign-in.
                 </p>
@@ -412,7 +433,7 @@ export default function DriveSyncPanel({
 
           {reauthRequired && (
             <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-              <p className="font-semibold">Drive Write Scope Required</p>
+              <p className="font-semibold">Drive Authorization Update Required</p>
               <p className="mt-0.5">
                 {driveStatus?.reauthorization_reason ||
                   "Click Reconnect Google Drive below once to grant full Drive read/write access (https://www.googleapis.com/auth/drive) for folder creation and local-to-Drive migration."}
@@ -431,8 +452,8 @@ export default function DriveSyncPanel({
                 <LogIn className="h-3.5 w-3.5" />
                 <span>
                   {connectingOAuth
-                    ? "Redirecting to Google..."
-                    : oauthAuthorized
+                    ? "Connecting to Google..."
+                    : needsReconnect
                     ? "Reconnect Google Drive"
                     : "Connect Google Drive"}
                 </span>
@@ -540,7 +561,12 @@ export default function DriveSyncPanel({
               <button
                 type="button"
                 onClick={handleDriveSync}
-                disabled={syncingDrive || authMode === "local"}
+                disabled={syncingDrive || !canSyncDrive}
+                title={
+                  !canSyncDrive
+                    ? "Authorize Google Drive and configure a Folder ID before syncing."
+                    : "Sync Excel files from Google Drive"
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <FolderSync className={`h-3.5 w-3.5 ${syncingDrive ? "animate-spin" : ""}`} />
@@ -562,7 +588,7 @@ export default function DriveSyncPanel({
                   Local Excel Pipeline &amp; 2026 Dataset
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Supports .xlsx (OpenPyXL) and .xls (xlrd) with 3-layer validation
+                  Supports .xlsx, .xlsm (OpenPyXL), and .xls (xlrd) with 3-layer validation
                 </p>
               </div>
             </div>

@@ -30,7 +30,7 @@ from app.ingestion.sync_service import (
 
 logger = logging.getLogger("excelrag.migration")
 
-SUPPORTED_EXCEL_SUFFIXES = {".xlsx", ".xls"}
+SUPPORTED_EXCEL_SUFFIXES = {".xlsx", ".xls", ".xlsm"}
 
 
 class MigrationFileResult(BaseModel):
@@ -71,8 +71,11 @@ def _compute_checksums(data: bytes) -> tuple[str, str]:
 
 
 def _infer_mime_type(file_name: str) -> str:
-    if file_name.lower().endswith(".xls"):
+    lower_name = file_name.lower()
+    if lower_name.endswith(".xls"):
         return "application/vnd.ms-excel"
+    if lower_name.endswith(".xlsm"):
+        return "application/vnd.ms-excel.sheet.macroEnabled.12"
     return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
