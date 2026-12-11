@@ -24,3 +24,7 @@ backend/credentials/
 data/
 *.xlsx
 *.xls
+*.xlsm
+*.wav
+excelrag-promo-video/
+excelrag-premium-commercial/
